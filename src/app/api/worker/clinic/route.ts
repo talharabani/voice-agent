@@ -147,6 +147,7 @@ export async function GET(request: Request) {
         off_days: clinic?.off_days?.trim() || 'Check clinic timings',
         default_slot_minutes: defaultSlotMinutes,
         booking_rules: clinic?.booking_rules?.trim() || '',
+        auto_send_whatsapp: Boolean(clinic?.auto_send_whatsapp),
         default_language: LANGUAGE_LABELS[langCode] || 'Urdu',
         tone: 'warm, polite and professional',
         emergency_number: clinic?.phone || '1122',

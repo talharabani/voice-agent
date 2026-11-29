@@ -162,9 +162,13 @@ export async function PATCH(
     if (error) throw error;
 
     let notificationError: string | null = null;
-    if (finalStatus === 'confirmed' && (changes.status === 'confirmed' || notify)) {
-      try { await sendAppointmentConfirmation(id, user.id); }
-      catch (err) {
+    if (
+      (finalStatus === 'confirmed' || finalStatus === 'rescheduled') &&
+      (changes.status === 'confirmed' || notify)
+    ) {
+      try {
+        await sendAppointmentConfirmation(id, user.id, { allowRetry: Boolean(notify) });
+      } catch (err) {
         console.error('Appointment notification failed', err);
         notificationError = 'Appointment saved, but the WhatsApp result could not be recorded. Check its status before retrying.';
       }

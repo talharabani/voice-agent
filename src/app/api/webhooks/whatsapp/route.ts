@@ -49,17 +49,54 @@ export async function POST(request: Request) {
     return new Response('Invalid JSON', { status: 400 })
   }
 
-  const payload = z.object({ entry: z.array(z.object({ changes: z.array(z.object({ value: z.object({ statuses: z.array(z.object({ id: z.string(), status: z.string() })).optional() }) })) })) }).safeParse(body)
+  const payload = z.object({
+    entry: z.array(
+      z.object({
+        changes: z.array(
+          z.object({
+            value: z.object({
+              statuses: z
+                .array(
+                  z.object({
+                    id: z.string(),
+                    status: z.string(),
+                    errors: z
+                      .array(
+                        z.object({
+                          code: z.number().optional(),
+                          title: z.string().optional(),
+                          message: z.string().optional(),
+                        })
+                      )
+                      .optional(),
+                  })
+                )
+                .optional(),
+            }),
+          })
+        ),
+      })
+    ),
+  }).safeParse(body)
   if (payload.success) {
     for (const entry of payload.data.entry) for (const change of entry.changes) for (const event of change.value.statuses ?? []) {
       const predecessors: Record<string, string[]> = {
-        sent: ['sending', 'accepted'], delivered: ['sending', 'accepted', 'sent'],
-        read: ['sending', 'accepted', 'sent', 'delivered'], failed: ['sending', 'accepted', 'sent'],
+        sent: ['queued', 'sending', 'accepted'],
+        delivered: ['queued', 'sending', 'accepted', 'sent'],
+        read: ['queued', 'sending', 'accepted', 'sent', 'delivered'],
+        failed: ['queued', 'sending', 'accepted', 'sent'],
       }
       if (!predecessors[event.status]) continue
+      const firstErr = event.errors?.[0]
+      const failureDetail =
+        event.status === 'failed'
+          ? firstErr?.title || firstErr?.message
+            ? `WhatsApp delivery failed${firstErr.code ? ` (code ${firstErr.code})` : ''}: ${firstErr.title || firstErr.message}`
+            : 'WhatsApp could not deliver the confirmation. Check the recipient and Meta account.'
+          : null
       const { error } = await supabaseAdmin.from('appointments').update({
         whatsapp_status: event.status,
-        whatsapp_error: event.status === 'failed' ? 'WhatsApp could not deliver the confirmation. Check the recipient and Meta account.' : null,
+        whatsapp_error: failureDetail,
       }).eq('whatsapp_message_id', event.id).in('whatsapp_status', predecessors[event.status])
       if (error) return new Response('Could not record delivery update', { status: 503 })
     }

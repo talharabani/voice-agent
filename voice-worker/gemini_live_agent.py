@@ -50,7 +50,15 @@ async def entrypoint(ctx: JobContext):
         )
         return
 
-    await session.start(agent=ClinicAgent(clinic_cfg), room=ctx.room)
+    clinic_agent = ClinicAgent(clinic_cfg)
+
+    async def _on_shutdown(reason: str = "") -> None:
+        logger.info("Gemini Live call shutdown triggered (reason=%s); running post-call backend hooks.", reason or "normal")
+        await clinic_agent.notify_call_ended()
+
+    ctx.add_shutdown_callback(_on_shutdown)
+
+    await session.start(agent=clinic_agent, room=ctx.room)
 
     await session.generate_reply(
         instructions=(

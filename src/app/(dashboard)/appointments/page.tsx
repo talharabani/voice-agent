@@ -2,9 +2,12 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  AlertCircle,
   Calendar as CalendarIcon,
   CalendarCheck,
+  CalendarClock,
   Check,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -15,15 +18,25 @@ import {
   LayoutGrid,
   List,
   MessageCircle,
+  PhoneCall,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
+  Send,
   User,
   X,
+  XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
 import { AppointmentHandoff } from "@/components/dashboard/appointment-handoff";
 import { WhatsAppDraft } from "@/components/dashboard/whatsapp-draft";
+import {
+  computeAppointmentStats,
+  deriveBookingSource,
+  getAppointmentDateKeyInTimezone,
+  type AppointmentDashboardStats,
+} from "@/lib/appointment-stats";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -38,6 +51,12 @@ import type { AppointmentRow, DoctorRow } from "@/types/database";
 
 type Appointment = AppointmentRow & { agents: { name: string } | null };
 
+type ClinicMeta = {
+  clinic_name: string | null;
+  timezone: string;
+  auto_send_whatsapp: boolean;
+};
+
 const HOUR_START = 8; // 08 AM
 const HOUR_END = 21; // 09 PM
 const ROW_HEIGHT = 64; // px per hour
@@ -46,16 +65,53 @@ const WEEKDAY_LABELS = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"] as cons
 const MINI_WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] as const;
 
 const MESSAGE_LABELS: Record<string, string> = {
-  not_sent: "Not sent",
-  setup_required: "Action needed",
+  not_requested: "Not requested",
+  not_sent: "Not requested",
+  queued: "Queued",
+  setup_required: "Setup required",
   sending: "Sending",
-  accepted: "Accepted by WhatsApp",
+  accepted: "Sent",
   sent: "Sent",
   delivered: "Delivered",
   read: "Read",
   failed: "Failed",
   unknown: "Check Meta",
 };
+
+function whatsappPillClass(status: string): string {
+  switch (status) {
+    case "delivered":
+    case "read":
+      return "border-[#7E9B76]/70 bg-[#E6EFE2] text-[#2F4D34]";
+    case "sent":
+    case "accepted":
+      return "border-[#5D859B]/60 bg-[#E4EEF3] text-[#2B5368]";
+    case "queued":
+    case "sending":
+      return "border-[#C99B58]/70 bg-[#F7EEDB] text-[#7A541F]";
+    case "failed":
+    case "setup_required":
+    case "unknown":
+      return "border-red-300 bg-red-50 text-red-800";
+    default:
+      return "border-brand-border bg-brand-bg text-brand-muted";
+  }
+}
+
+function canRetryOrSendWhatsApp(appt: Appointment): boolean {
+  if (!["confirmed", "rescheduled"].includes(appt.status)) return false;
+  return ["not_sent", "not_requested", "queued", "failed", "setup_required"].includes(
+    appt.whatsapp_status
+  );
+}
+
+function bookingSourceLabel(appt: Appointment): { label: string; isVoice: boolean } {
+  const src = deriveBookingSource(appt);
+  if (src === "manual_dashboard") {
+    return { label: "Dashboard", isVoice: false };
+  }
+  return { label: "AI Voice Call", isVoice: true };
+}
 
 function startOfWeekMonday(date: Date): Date {
   const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
@@ -166,6 +222,15 @@ function cardStyleForStatus(status: Appointment["status"], isSelected: boolean):
 export default function AppointmentsPage() {
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [doctors, setDoctors] = useState<DoctorRow[]>([]);
+  const [clinicMeta, setClinicMeta] = useState<ClinicMeta>({
+    clinic_name: null,
+    timezone: "Asia/Karachi",
+    auto_send_whatsapp: false,
+  });
+  const [serverStats, setServerStats] = useState<AppointmentDashboardStats | null>(null);
+  const [whatsappReady, setWhatsappReady] = useState<boolean>(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
+  const [syncing, setSyncing] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
@@ -177,6 +242,7 @@ export default function AppointmentsPage() {
   );
   const [viewMode, setViewMode] = useState<"calendar" | "list">("calendar");
   const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [todayOnly, setTodayOnly] = useState(false);
   const [doctorFilterId, setDoctorFilterId] = useState<string>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [now, setNow] = useState<Date>(() => new Date());
@@ -205,42 +271,74 @@ export default function AppointmentsPage() {
     whatsapp_consent: false,
   });
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (options?: { silent?: boolean }) => {
+    if (!options?.silent) setSyncing(true);
     try {
       const [res, doctorRes] = await Promise.all([
-        fetch("/api/appointments"),
-        fetch("/api/doctors"),
+        fetch("/api/appointments", { cache: "no-store" }),
+        fetch("/api/doctors", { cache: "no-store" }),
       ]);
       const data = await res.json();
       if (!res.ok) throw new Error(data.error ?? "Could not load appointments");
       setAppointments(data.appointments ?? []);
+      if (data.clinic) {
+        setClinicMeta({
+          clinic_name: data.clinic.clinic_name ?? null,
+          timezone: data.clinic.timezone || "Asia/Karachi",
+          auto_send_whatsapp: Boolean(data.clinic.auto_send_whatsapp),
+        });
+      }
+      if (data.stats) setServerStats(data.stats);
+      setWhatsappReady(Boolean(data.whatsappConfigured));
+      setLastSyncedAt(new Date());
       setError("");
 
       const doctorData = await doctorRes.json();
       if (doctorRes.ok) {
         setDoctors(doctorData.doctors ?? []);
-      } else {
+      } else if (!options?.silent) {
         setError(
           "Doctor directory is temporarily unavailable. Please try again before confirming appointments."
         );
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not load appointments");
+      if (!options?.silent) {
+        setError(err instanceof Error ? err.message : "Could not load appointments");
+      }
     } finally {
       setLoading(false);
+      setSyncing(false);
     }
   }, []);
 
   useEffect(() => {
     void load();
-    const refresh = () => void load();
+    const refresh = () => void load({ silent: true });
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void load({ silent: true });
+    };
     window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", onVisibility);
+    // Live auto-refresh every 12 seconds when tab is visible so AI call bookings appear immediately
+    const poller = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void load({ silent: true });
+      }
+    }, 12_000);
     const clock = setInterval(() => setNow(new Date()), 60_000);
     return () => {
       window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", onVisibility);
+      clearInterval(poller);
       clearInterval(clock);
     };
   }, [load]);
+
+  const liveStats = useMemo(
+    () => computeAppointmentStats(appointments, clinicMeta.timezone, now),
+    [appointments, clinicMeta.timezone, now]
+  );
+  const stats = serverStats && appointments.length === serverStats.total ? serverStats : liveStats;
 
   const weekStart = useMemo(() => startOfWeekMonday(selectedDate), [selectedDate]);
   const weekDays = useMemo(
@@ -251,7 +349,16 @@ export default function AppointmentsPage() {
   const filteredAppointments = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return appointments.filter((a) => {
-      if (statusFilter !== "all" && a.status !== statusFilter) return false;
+      if (todayOnly) {
+        if (a.status === "cancelled") return false;
+        const dateKey = getAppointmentDateKeyInTimezone(a, clinicMeta.timezone);
+        if (dateKey !== stats.todayDateKey) return false;
+      }
+      if (statusFilter === "pending_all") {
+        if (a.status !== "pending" && a.status !== "requested") return false;
+      } else if (statusFilter !== "all" && a.status !== statusFilter) {
+        return false;
+      }
       if (doctorFilterId !== "all") {
         const doc = doctors.find((d) => d.id === doctorFilterId);
         const matchesId = a.doctor_id === doctorFilterId;
@@ -270,6 +377,7 @@ export default function AppointmentsPage() {
           a.doctor_name,
           a.requested_doctor,
           a.patient_concern,
+          clinicMeta.clinic_name,
         ]
           .filter(Boolean)
           .join(" ")
@@ -278,7 +386,7 @@ export default function AppointmentsPage() {
       }
       return true;
     });
-  }, [appointments, doctorFilterId, doctors, searchQuery, statusFilter]);
+  }, [appointments, clinicMeta.clinic_name, clinicMeta.timezone, doctorFilterId, doctors, searchQuery, stats.todayDateKey, statusFilter, todayOnly]);
 
   const { weekEvents, unscheduledRequests, daysWithEvents } = useMemo(() => {
     const daySet = new Set<string>();
@@ -439,28 +547,34 @@ export default function AppointmentsPage() {
     }
     const headers = [
       "Reference ID",
+      "Clinic",
       "Patient",
       "Phone",
       "Doctor",
       "Service",
       "Status",
+      "Source",
       "Requested Time",
       "Confirmed Slot",
       "WhatsApp Status",
+      "Created At",
     ];
     const escape = (val: string | null | undefined) =>
       `"${String(val ?? "").replace(/"/g, '""')}"`;
     const rows = filteredAppointments.map((a) =>
       [
         a.reference_code,
+        clinicMeta.clinic_name || "Clinic",
         a.customer_name,
         a.customer_phone,
         a.doctor_name || a.requested_doctor,
         a.service,
         a.status,
+        bookingSourceLabel(a).label,
         a.requested_time,
         a.scheduled_at ? new Date(a.scheduled_at).toLocaleString() : "",
-        a.whatsapp_status,
+        MESSAGE_LABELS[a.whatsapp_status] || a.whatsapp_status,
+        a.created_at ? new Date(a.created_at).toLocaleString() : "",
       ]
         .map(escape)
         .join(",")
@@ -500,9 +614,14 @@ export default function AppointmentsPage() {
     [doctors]
   );
 
-  const requestedCount = appointments.filter((a) => a.status === "requested" || a.status === "pending").length;
-  const confirmedCount = appointments.filter((a) => a.status === "confirmed").length;
-  const rescheduledCount = appointments.filter((a) => a.status === "rescheduled").length;
+  const requestedCount = stats.pending;
+  const confirmedCount = stats.confirmed;
+  const rescheduledCount = stats.rescheduled;
+
+  async function retryWhatsApp(appt: Appointment) {
+    if (!canRetryOrSendWhatsApp(appt)) return;
+    await update(appt.id, { notify: true, whatsapp_consent: true });
+  }
 
   function copyReference(code: string) {
     void navigator.clipboard?.writeText(code).then(() => {
@@ -517,20 +636,144 @@ export default function AppointmentsPage() {
       {/* Top Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl font-semibold tracking-tight text-brand-text sm:text-3xl">
-            Appointments
-          </h1>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="font-display text-2xl font-semibold tracking-tight text-brand-text sm:text-3xl">
+              Appointments
+            </h1>
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-[#7E9B76]/50 bg-[#E6EFE2] px-2.5 py-0.5 font-data text-[10px] font-medium text-[#2F4D34]">
+              <span className="size-1.5 animate-pulse rounded-full bg-[#4A6850]" />
+              Live{lastSyncedAt ? ` · ${lastSyncedAt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}` : ""}
+            </span>
+            <span className="rounded-full border border-brand-border bg-brand-surface px-2.5 py-0.5 font-data text-[10px] text-brand-muted">
+              {clinicMeta.timezone}
+            </span>
+          </div>
           <p className="mt-0.5 text-sm text-brand-muted">
-            Manage your clinic schedule, review AI call requests, and confirm patient slots.
+            {clinicMeta.clinic_name ? `${clinicMeta.clinic_name} · ` : ""}
+            Live AI voice call bookings, schedule management, and WhatsApp confirmation tracking.
           </p>
         </div>
-        <Button
-          onClick={() => openNewBooking()}
-          className="h-10 rounded-full bg-brand-text px-5 text-brand-bg shadow-xs hover:bg-brand-text/90"
-        >
-          <Plus className="size-4" />
-          New appointment
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {!whatsappReady && (
+            <span
+              title="Set META_ACCESS_TOKEN and META_PHONE_NUMBER_ID to enable automated WhatsApp delivery"
+              className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-3 py-1.5 text-[11px] font-medium text-amber-900"
+            >
+              <AlertCircle className="size-3.5" />
+              WhatsApp API setup pending
+            </span>
+          )}
+          <Button
+            onClick={() => openNewBooking()}
+            className="h-10 rounded-full bg-brand-text px-5 text-brand-bg shadow-xs hover:bg-brand-text/90"
+          >
+            <Plus className="size-4" />
+            New appointment
+          </Button>
+        </div>
+      </div>
+
+      {/* Dynamic Timezone-Aware Stats Strip */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+        {([
+          {
+            key: "today",
+            label: "Today's Appointments",
+            value: stats.todayTotal,
+            sub: stats.todayDateKey,
+            icon: CalendarIcon,
+            active: todayOnly && statusFilter === "all",
+            accent: "text-[#3F5D45]",
+            onClick: () => {
+              if (todayOnly && statusFilter === "all") {
+                setTodayOnly(false);
+              } else {
+                setTodayOnly(true);
+                setStatusFilter("all");
+                setViewMode("list");
+              }
+            },
+          },
+          {
+            key: "confirmed",
+            label: "Confirmed",
+            value: stats.confirmed,
+            sub: "Ready & booked",
+            icon: CheckCircle2,
+            active: !todayOnly && statusFilter === "confirmed",
+            accent: "text-[#3F5D45]",
+            onClick: () => {
+              setTodayOnly(false);
+              setStatusFilter((prev) => (prev === "confirmed" ? "all" : "confirmed"));
+            },
+          },
+          {
+            key: "pending",
+            label: "Pending",
+            value: stats.pending,
+            sub: "Awaiting confirmation",
+            icon: CalendarClock,
+            active: !todayOnly && (statusFilter === "pending_all" || statusFilter === "requested" || statusFilter === "pending"),
+            accent: "text-amber-800",
+            onClick: () => {
+              setTodayOnly(false);
+              setStatusFilter((prev) => (prev === "pending_all" ? "all" : "pending_all"));
+            },
+          },
+          {
+            key: "rescheduled",
+            label: "Rescheduled",
+            value: stats.rescheduled,
+            sub: "Updated slots",
+            icon: RotateCcw,
+            active: !todayOnly && statusFilter === "rescheduled",
+            accent: "text-[#2B5368]",
+            onClick: () => {
+              setTodayOnly(false);
+              setStatusFilter((prev) => (prev === "rescheduled" ? "all" : "rescheduled"));
+            },
+          },
+          {
+            key: "cancelled",
+            label: "Cancelled",
+            value: stats.cancelled,
+            sub: "Released slots",
+            icon: XCircle,
+            active: !todayOnly && statusFilter === "cancelled",
+            accent: "text-red-700",
+            onClick: () => {
+              setTodayOnly(false);
+              setStatusFilter((prev) => (prev === "cancelled" ? "all" : "cancelled"));
+            },
+          },
+        ] as const).map((card) => {
+          const Icon = card.icon;
+          return (
+            <button
+              key={card.key}
+              type="button"
+              onClick={card.onClick}
+              className={`group flex flex-col justify-between rounded-2xl border p-4 text-left transition-all ${
+                card.active
+                  ? "border-[#5B7760] bg-[#E6EFE2]/70 ring-1 ring-[#5B7760]/40"
+                  : "border-brand-border bg-brand-surface hover:border-[#5B7760]/60 hover:bg-brand-surface-raised"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-brand-muted">{card.label}</span>
+                <Icon className={`size-4 ${card.accent}`} />
+              </div>
+              <div className="mt-2 flex items-baseline justify-between gap-2">
+                <span className="font-display text-2xl font-semibold tracking-tight text-brand-text">
+                  {card.value}
+                </span>
+                <span className="truncate font-data text-[10px] text-brand-muted">
+                  {card.sub}
+                </span>
+              </div>
+            </button>
+          );
+        })}
       </div>
 
       {/* Action Toolbar */}
@@ -541,18 +784,31 @@ export default function AppointmentsPage() {
             <select
               aria-label="Filter appointments by status"
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
+              onChange={(e) => {
+                setTodayOnly(false);
+                setStatusFilter(e.target.value);
+              }}
               className="bg-transparent font-medium text-brand-text outline-none"
             >
               <option value="all">All statuses ({appointments.length})</option>
-              <option value="requested">Requested ({requestedCount})</option>
-              <option value="pending">Pending</option>
+              <option value="pending_all">Pending / Requested ({requestedCount})</option>
               <option value="confirmed">Confirmed ({confirmedCount})</option>
               <option value="rescheduled">Rescheduled ({rescheduledCount})</option>
               <option value="completed">Completed</option>
-              <option value="cancelled">Cancelled</option>
+              <option value="cancelled">Cancelled ({stats.cancelled})</option>
             </select>
           </div>
+
+          {todayOnly && (
+            <button
+              type="button"
+              onClick={() => setTodayOnly(false)}
+              className="inline-flex items-center gap-1 rounded-full border border-[#5B7760] bg-[#E6EFE2] px-3 py-1 text-xs font-medium text-[#2F4D34]"
+            >
+              Today ({stats.todayDateKey})
+              <X className="size-3" />
+            </button>
+          )}
 
           <button
             type="button"
@@ -587,7 +843,7 @@ export default function AppointmentsPage() {
             aria-label="Refresh appointments"
             className="inline-flex size-8 items-center justify-center rounded-full border border-brand-border bg-brand-surface text-brand-muted transition-colors hover:bg-brand-surface-raised hover:text-brand-text"
           >
-            <RefreshCw className="size-3.5" />
+            <RefreshCw className={`size-3.5 ${syncing ? "animate-spin" : ""}`} />
           </button>
         </div>
 
@@ -1103,16 +1359,42 @@ export default function AppointmentsPage() {
                               >
                                 {formatTimeRange(start)}
                               </p>
-                              <p
-                                className={`truncate text-[10px] ${
-                                  isSelected ? "text-[#F8F4E9]/90" : "text-brand-muted"
-                                }`}
-                              >
-                                {appt.customer_name || "Patient"}
-                                {appt.doctor_name || appt.requested_doctor
-                                  ? ` · ${appt.doctor_name || appt.requested_doctor}`
-                                  : ""}
-                              </p>
+                              <div className="flex items-center justify-between gap-1">
+                                <p
+                                  className={`truncate text-[10px] ${
+                                    isSelected ? "text-[#F8F4E9]/90" : "text-brand-muted"
+                                  }`}
+                                >
+                                  {appt.customer_name || "Patient"}
+                                  {appt.doctor_name || appt.requested_doctor
+                                    ? ` · ${appt.doctor_name || appt.requested_doctor}`
+                                    : ""}
+                                </p>
+                                <span
+                                  title={`WhatsApp: ${MESSAGE_LABELS[appt.whatsapp_status] || "Not requested"}`}
+                                  className={`shrink-0 font-data text-[9px] uppercase ${
+                                    isSelected
+                                      ? "text-[#F8F4E9]/90"
+                                      : appt.whatsapp_status === "delivered" || appt.whatsapp_status === "read" || appt.whatsapp_status === "sent" || appt.whatsapp_status === "accepted"
+                                        ? "text-[#2F4D34]"
+                                        : appt.whatsapp_status === "failed" || appt.whatsapp_status === "setup_required"
+                                          ? "text-red-700"
+                                          : appt.whatsapp_status === "queued" || appt.whatsapp_status === "sending"
+                                            ? "text-amber-800"
+                                            : "text-brand-muted/70"
+                                  }`}
+                                >
+                                  {appt.whatsapp_status === "delivered" || appt.whatsapp_status === "read"
+                                    ? "WA ✓✓"
+                                    : appt.whatsapp_status === "sent" || appt.whatsapp_status === "accepted"
+                                      ? "WA ✓"
+                                      : appt.whatsapp_status === "queued" || appt.whatsapp_status === "sending"
+                                        ? "WA …"
+                                        : appt.whatsapp_status === "failed" || appt.whatsapp_status === "setup_required"
+                                          ? "WA !"
+                                          : ""}
+                                </span>
+                              </div>
                             </button>
                           );
                         })}
@@ -1148,73 +1430,130 @@ export default function AppointmentsPage() {
                   No matching appointments found.
                 </div>
               ) : (
-                filteredAppointments.map((appointment) => (
-                  <article
-                    key={appointment.id}
-                    className="flex flex-wrap items-center justify-between gap-4 py-4 first:pt-0 last:pb-0"
-                  >
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        {appointment.reference_code && (
-                          <button
-                            type="button"
-                            onClick={() => copyReference(appointment.reference_code!)}
-                            className="inline-flex items-center gap-1 rounded-md border border-brand-border bg-brand-bg px-2 py-0.5 font-data text-[11px] font-medium text-[#4A6850] hover:bg-brand-surface-raised"
-                            title="Copy appointment reference number"
+                filteredAppointments.map((appointment) => {
+                  const source = bookingSourceLabel(appointment);
+                  const waLabel = MESSAGE_LABELS[appointment.whatsapp_status] || "Not requested";
+                  const canRetry = canRetryOrSendWhatsApp(appointment);
+
+                  return (
+                    <article
+                      key={appointment.id}
+                      className="flex flex-wrap items-start justify-between gap-4 py-4 first:pt-0 last:pb-0"
+                    >
+                      <div className="min-w-0 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {appointment.reference_code && (
+                            <button
+                              type="button"
+                              onClick={() => copyReference(appointment.reference_code!)}
+                              className="inline-flex items-center gap-1 rounded-md border border-brand-border bg-brand-bg px-2 py-0.5 font-data text-[11px] font-medium text-[#4A6850] hover:bg-brand-surface-raised"
+                              title="Copy appointment reference number"
+                            >
+                              {appointment.reference_code}
+                              {copiedRef === appointment.reference_code ? (
+                                <Check className="size-3" />
+                              ) : (
+                                <Copy className="size-3" />
+                              )}
+                            </button>
+                          )}
+                          <h3 className="font-display text-base font-semibold text-brand-text">
+                            {appointment.customer_name || "Unknown caller"}
+                          </h3>
+                          <Badge
+                            variant={
+                              appointment.status === "cancelled"
+                                ? "destructive"
+                                : appointment.status === "confirmed" || appointment.status === "rescheduled"
+                                  ? "default"
+                                  : "secondary"
+                            }
+                            className="uppercase tracking-wider text-[10px]"
                           >
-                            {appointment.reference_code}
-                            {copiedRef === appointment.reference_code ? (
-                              <Check className="size-3" />
+                            {appointment.status}
+                          </Badge>
+                          <span className="inline-flex items-center gap-1 rounded-full border border-brand-border bg-brand-surface-raised px-2 py-0.5 font-data text-[10px] text-brand-muted">
+                            {source.isVoice ? (
+                              <PhoneCall className="size-2.5 text-[#5B7760]" />
                             ) : (
-                              <Copy className="size-3" />
+                              <CalendarCheck className="size-2.5 text-brand-muted" />
                             )}
-                          </button>
-                        )}
-                        <h3 className="font-display text-base font-semibold text-brand-text">
-                          {appointment.customer_name || "Unknown caller"}
-                        </h3>
-                        <Badge
-                          variant={
-                            appointment.status === "cancelled"
-                              ? "destructive"
-                              : appointment.status === "confirmed" || appointment.status === "rescheduled"
-                                ? "default"
-                                : "secondary"
-                          }
-                        >
-                          {appointment.status}
-                        </Badge>
+                            {source.label}
+                          </span>
+                          <span
+                            title={appointment.whatsapp_error || `WhatsApp confirmation: ${waLabel}`}
+                            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-data text-[10px] font-medium ${whatsappPillClass(appointment.whatsapp_status)}`}
+                          >
+                            <MessageCircle className="size-2.5" />
+                            WA: {waLabel}
+                          </span>
+                        </div>
+
+                        <p className="text-xs text-brand-muted">
+                          {clinicMeta.clinic_name ? (
+                            <span className="font-medium text-brand-text">{clinicMeta.clinic_name}</span>
+                          ) : null}
+                          {clinicMeta.clinic_name ? " · " : ""}
+                          {appointment.service || "Clinic consultation"} ·{" "}
+                          {appointment.doctor_name ||
+                            appointment.requested_doctor ||
+                            "Doctor to assign"}{" "}
+                          · {appointment.customer_phone || "No phone"}
+                        </p>
+
+                        <p className="font-data text-[11px] text-brand-muted">
+                          Slot:{" "}
+                          {appointment.scheduled_at
+                            ? new Date(appointment.scheduled_at).toLocaleString([], {
+                                dateStyle: "medium",
+                                timeStyle: "short",
+                              })
+                            : appointment.requested_time || "Awaiting slot confirmation"}{" "}
+                          · Booked{" "}
+                          {new Date(appointment.created_at).toLocaleString([], {
+                            dateStyle: "short",
+                            timeStyle: "short",
+                          })}
+                        </p>
+
+                        {appointment.whatsapp_error &&
+                          ["failed", "setup_required", "unknown"].includes(appointment.whatsapp_status) && (
+                            <p className="flex items-center gap-1.5 text-[11px] text-red-700">
+                              <AlertCircle className="size-3 shrink-0" />
+                              <span>{appointment.whatsapp_error}</span>
+                            </p>
+                          )}
                       </div>
-                      <p className="text-xs text-brand-muted">
-                        {appointment.service || "Clinic consultation"} ·{" "}
-                        {appointment.doctor_name ||
-                          appointment.requested_doctor ||
-                          "Doctor to assign"}{" "}
-                        · {appointment.customer_phone || "No phone"}
-                      </p>
-                      <p className="font-data text-[11px] text-brand-muted">
-                        {appointment.scheduled_at
-                          ? new Date(appointment.scheduled_at).toLocaleString()
-                          : appointment.requested_time || "Awaiting slot confirmation"}{" "}
-                        · WhatsApp: {MESSAGE_LABELS[appointment.whatsapp_status] || "Not sent"}
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <AppointmentHandoff id={appointment.id} />
-                      {["requested", "confirmed"].includes(appointment.status) && (
-                        <WhatsAppDraft id={appointment.id} />
-                      )}
-                      <Button
-                        size="sm"
-                        onClick={() => openScheduleEditor(appointment)}
-                        className="rounded-full bg-[#5B7760] text-white hover:bg-[#4c6651]"
-                      >
-                        <CalendarCheck className="size-3.5" />
-                        Edit schedule
-                      </Button>
-                    </div>
-                  </article>
-                ))
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <AppointmentHandoff id={appointment.id} />
+                        {["requested", "confirmed", "rescheduled"].includes(appointment.status) && (
+                          <WhatsAppDraft id={appointment.id} />
+                        )}
+                        {canRetry && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={busy === appointment.id}
+                            onClick={() => void retryWhatsApp(appointment)}
+                            className="rounded-full"
+                          >
+                            <Send className="size-3" />
+                            {appointment.whatsapp_status === "failed" ? "Retry WhatsApp" : "Send WhatsApp"}
+                          </Button>
+                        )}
+                        <Button
+                          size="sm"
+                          onClick={() => openScheduleEditor(appointment)}
+                          className="rounded-full bg-[#5B7760] text-white hover:bg-[#4c6651]"
+                        >
+                          <CalendarCheck className="size-3.5" />
+                          Edit schedule
+                        </Button>
+                      </div>
+                    </article>
+                  );
+                })
               )}
             </div>
           )}
@@ -1371,7 +1710,7 @@ export default function AppointmentsPage() {
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-brand-border pt-3">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <AppointmentHandoff id={selected.id} />
-                  {["requested", "confirmed"].includes(selected.status) && (
+                  {["requested", "confirmed", "rescheduled"].includes(selected.status) && (
                     <WhatsAppDraft id={selected.id} />
                   )}
                 </div>
@@ -1419,13 +1758,21 @@ export default function AppointmentsPage() {
                 </div>
               )}
 
+              {selected.whatsapp_error &&
+                ["failed", "setup_required", "unknown"].includes(selected.whatsapp_status) && (
+                  <p className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+                    <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+                    <span>{selected.whatsapp_error}</span>
+                  </p>
+                )}
+
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-brand-bg/70 px-3 py-2 text-xs">
                 <span className="flex items-center gap-1.5 text-brand-muted">
                   <MessageCircle className="size-3.5 text-[#5B7760]" />
                   Quick actions
                 </span>
                 <div className="flex flex-wrap gap-1.5">
-                  {selected.status === "confirmed" && (
+                  {["confirmed", "rescheduled"].includes(selected.status) && (
                     <>
                       <Button
                         type="button"
@@ -1436,22 +1783,24 @@ export default function AppointmentsPage() {
                       >
                         Mark completed
                       </Button>
-                      {["not_sent", "failed", "setup_required"].includes(
-                        selected.whatsapp_status
-                      ) && (
+                      {canRetryOrSendWhatsApp(selected) && (
                         <Button
                           type="button"
                           variant="outline"
                           size="sm"
                           disabled={!!busy}
-                          onClick={() => void update(selected.id, { notify: true })}
+                          onClick={() =>
+                            void update(selected.id, { notify: true, whatsapp_consent: true })
+                          }
                         >
-                          Send WhatsApp
+                          {selected.whatsapp_status === "failed"
+                            ? "Retry WhatsApp"
+                            : "Send WhatsApp"}
                         </Button>
                       )}
                     </>
                   )}
-                  {["requested", "confirmed"].includes(selected.status) && (
+                  {["requested", "pending", "confirmed", "rescheduled"].includes(selected.status) && (
                     <Button
                       type="button"
                       variant="ghost"

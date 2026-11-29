@@ -22,6 +22,7 @@ interface ClinicFormState {
   custom_instructions: string;
   staff_notify_phone: string;
   staff_webhook_url: string;
+  auto_send_whatsapp: boolean;
   services: ClinicService[];
 }
 
@@ -37,6 +38,7 @@ const emptyClinic: ClinicFormState = {
   custom_instructions: '',
   staff_notify_phone: '',
   staff_webhook_url: '',
+  auto_send_whatsapp: false,
   services: [],
 };
 
@@ -77,6 +79,7 @@ export function ClinicProfile() {
             custom_instructions: data.clinic.custom_instructions ?? '',
             staff_notify_phone: data.clinic.staff_notify_phone ?? '',
             staff_webhook_url: data.clinic.staff_webhook_url ?? '',
+            auto_send_whatsapp: Boolean(data.clinic.auto_send_whatsapp),
             services: Array.isArray(data.clinic.services) ? data.clinic.services : [],
           });
         }
@@ -409,6 +412,26 @@ export function ClinicProfile() {
               </p>
             </div>
           </div>
+
+          <label className="flex max-w-3xl cursor-pointer items-start gap-3 rounded-xl border border-brand-border bg-brand-bg/70 p-4 text-sm">
+            <input
+              type="checkbox"
+              className="mt-1 size-4 accent-[#5B7760]"
+              disabled={loading || saving}
+              checked={clinic.auto_send_whatsapp}
+              onChange={(e) =>
+                setClinic((p) => ({ ...p, auto_send_whatsapp: e.target.checked }))
+              }
+            />
+            <span className="space-y-0.5">
+              <span className="block font-medium text-brand-text">
+                Automatically send WhatsApp confirmation after every confirmed voice call
+              </span>
+              <span className="block text-xs text-brand-muted">
+                When enabled, the backend automatically sends the patient&apos;s appointment confirmation &amp; reference number to their WhatsApp once a voice booking call ends. When off, confirmations are sent only when the patient asks for WhatsApp during the call.
+              </span>
+            </span>
+          </label>
 
           <div className="rounded-xl border border-brand-border bg-brand-bg p-4 text-sm">
             <p className="font-medium">WhatsApp confirmations: {ready ? 'Configured' : 'Setup pending'}</p>

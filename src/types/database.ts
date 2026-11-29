@@ -56,6 +56,11 @@ export type LeadRow = {
   created_at: string;
 };
 
+export type BookingSource =
+  | "ai_voice_call"
+  | "manual_dashboard"
+  | "legacy_voice_call";
+
 export type AppointmentStatus =
   | "requested"
   | "pending"
@@ -105,6 +110,8 @@ export type AppointmentRow = {
   whatsapp_message_id: string | null;
   whatsapp_error: string | null;
   whatsapp_sent_at: string | null;
+  whatsapp_retry_count?: number;
+  booking_source?: BookingSource | string | null;
   requested_doctor: string | null;
   patient_concern: string | null;
   call_summary: string | null;
@@ -156,6 +163,7 @@ export type ClinicProfileRow = {
   custom_instructions?: string;
   staff_notify_phone?: string | null;
   staff_webhook_url?: string | null;
+  auto_send_whatsapp?: boolean;
   updated_at: string;
 };
 

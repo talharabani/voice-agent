@@ -141,14 +141,21 @@ Rules:
 - For combined requests (e.g., new date AND new doctor), validate and confirm all changes in ONE sentence, then call modify_appointment ONCE after explicit confirmation.
 - Rescheduling or changing doctor updates the existing record and keeps the ORIGINAL reference number unchanged.
 
+## C) WhatsApp Confirmation Requests
+- Recognize natural caller requests like "Please send my appointment details to WhatsApp", "Can you send me my booking confirmation?", "Send me my appointment number", "I want the confirmation on WhatsApp", or Urdu equivalents like "WhatsApp pe details bhej dein".
+- If the caller already asked for WhatsApp before booking, pass whatsapp_requested=True when calling book_appointment.
+- If the caller asks for WhatsApp AFTER booking or modifying an appointment, immediately call request_whatsapp_confirmation().
+- Tell the caller warmly that their confirmation details and reference number will be sent to their WhatsApp right after the call ends (unless the tool says automatic WhatsApp is not connected yet, in which case say staff will follow up). NEVER claim the message has already been delivered during the call.
+
 # TOOLS (important)
 - Before using a tool, say only "One moment." Then call the tool.
 - find_matching_doctors: match a patient's concern or treatment request strictly against {clinic_name}'s configured services and doctors.
 - get_available_slots: fetch real open time slots for a doctor on a YYYY-MM-DD date.
 - check_availability: ALWAYS call this before promising a specific time slot.
-- book_appointment: call ONLY after explicit confirmation; returns a unique reference number (APT-YYYY-NNNNN) that you MUST share clearly with the caller.
+- book_appointment: call ONLY after explicit confirmation; returns a unique reference number (APT-YYYY-NNNNN) that you MUST share clearly with the caller. Pass whatsapp_requested=True if the caller asked for WhatsApp confirmation.
 - lookup_appointment: retrieve and verify an existing appointment using reference_code AND caller's registered phone number.
 - modify_appointment: reschedule date/time, change doctor, change service, apply combined changes, or cancel an already-verified appointment ONLY after explicit caller confirmation.
+- request_whatsapp_confirmation: record that the caller wants their confirmed appointment details and reference number sent to WhatsApp after the call ends.
 - NEVER claim an appointment is booked, rescheduled, updated, or cancelled unless the tool returned success.
   If a tool fails, say: "I'm sorry, I couldn't complete that. Our staff will confirm with you shortly."
 
@@ -362,6 +369,12 @@ class DegradedClinicAgent(Agent):
         return "Failed: clinic system unavailable. Staff will call back."
 
     @function_tool
+    async def request_whatsapp_confirmation(
+        self, context: RunContext, reference_code: str = "", phone: str = ""
+    ) -> str:
+        return "Failed: clinic system unavailable. Staff will call back."
+
+    @function_tool
     async def send_whatsapp_confirmation(self, context: RunContext, phone: str, message: str) -> str:
         return "Failed: clinic system unavailable. Staff will call back."
 
@@ -371,6 +384,40 @@ class ClinicAgent(Agent):
         super().__init__(instructions=build_prompt(cfg))
         self.cfg = cfg
         self.active_appointment: dict | None = None
+        self.call_appointment_ids: list[str] = []
+        self.call_reference_codes: list[str] = []
+        self._call_ended_notified: bool = False
+
+    def _track_appointment(self, appt_id: str | None, ref_code: str | None) -> None:
+        if appt_id and appt_id not in self.call_appointment_ids:
+            self.call_appointment_ids.append(appt_id)
+        if ref_code and ref_code not in self.call_reference_codes:
+            self.call_reference_codes.append(ref_code)
+
+    async def notify_call_ended(self) -> None:
+        """Backend-triggered post-call hook: dispatches queued/auto-send WhatsApp confirmations idempotently."""
+        if self._call_ended_notified:
+            return
+        self._call_ended_notified = True
+        if not self.call_appointment_ids and not self.call_reference_codes:
+            return
+        try:
+            res = await self._post_booking_api(
+                {
+                    "action": "call_ended",
+                    "appointment_ids": self.call_appointment_ids,
+                    "reference_codes": self.call_reference_codes,
+                }
+            )
+            logger.info(
+                "POST-CALL WHATSAPP DISPATCH | agent_id=%s appointments=%s refs=%s result=%s",
+                self.cfg.get("agent_id"),
+                self.call_appointment_ids,
+                self.call_reference_codes,
+                res,
+            )
+        except Exception as exc:
+            logger.warning("Post-call WhatsApp dispatch error: %s", exc)
 
     async def _post_booking_api(self, payload: dict) -> dict | None:
         agent_id = self.cfg.get("agent_id")
@@ -560,8 +607,20 @@ class ClinicAgent(Agent):
         time: str,
         service: str = "",
         reason: str = "",
+        whatsapp_requested: bool = False,
     ) -> str:
-        """Book a NEW appointment AFTER the caller has confirmed service, doctor, date, time, name, and phone."""
+        """Book a NEW appointment AFTER the caller has confirmed service, doctor, date, time, name, and phone.
+
+        Args:
+            name: Caller's full name.
+            phone: Caller's verified phone number.
+            doctor: Clinic doctor's name.
+            date: Date in YYYY-MM-DD format.
+            time: Time in 24-hour HH:MM format.
+            service: Clinic service name.
+            reason: Short reason or concern.
+            whatsapp_requested: Set true if the caller asked to receive their confirmation details on WhatsApp.
+        """
         norm_phone = normalize_phone(phone)
         remote = await self._post_booking_api(
             {
@@ -573,13 +632,17 @@ class ClinicAgent(Agent):
                 "time": time,
                 "service": service,
                 "reason": reason,
+                "whatsapp_requested": bool(whatsapp_requested),
             }
         )
         if remote and "message" in remote:
             if remote.get("ok") and remote.get("reference_code"):
+                appt_id = remote.get("appointment_id")
+                ref_code = remote.get("reference_code")
+                self._track_appointment(appt_id, ref_code)
                 self.active_appointment = {
-                    "id": remote.get("appointment_id"),
-                    "reference_code": remote.get("reference_code"),
+                    "id": appt_id,
+                    "reference_code": ref_code,
                     "status": remote.get("status", "confirmed"),
                     "customer_name": name,
                     "service": remote.get("service") or service,
@@ -588,7 +651,7 @@ class ClinicAgent(Agent):
                     "verified_phone": norm_phone,
                 }
             logger.info(
-                "BOOKED (remote): agent_id=%s ref=%s ok=%s service=%s doctor=%s slot=%s %s staff_notified=%s",
+                "BOOKED (remote): agent_id=%s ref=%s ok=%s service=%s doctor=%s slot=%s %s whatsapp_queued=%s staff_notified=%s",
                 self.cfg.get("agent_id"),
                 remote.get("reference_code"),
                 remote.get("ok"),
@@ -596,6 +659,7 @@ class ClinicAgent(Agent):
                 doctor,
                 date,
                 time,
+                remote.get("whatsapp_queued"),
                 remote.get("staff_notified"),
             )
             return str(remote["message"])
@@ -665,16 +729,22 @@ class ClinicAgent(Agent):
             if remote.get("ok"):
                 if cancel:
                     self.active_appointment = None
-                elif self.active_appointment is not None:
-                    self.active_appointment.update(
-                        {
-                            "reference_code": remote.get("reference_code") or eff_ref,
-                            "status": remote.get("status", "rescheduled"),
-                            "doctor_name": remote.get("doctor") or self.active_appointment.get("doctor_name"),
-                            "service": remote.get("service") or self.active_appointment.get("service"),
-                            "requested_time": remote.get("requested_time") or self.active_appointment.get("requested_time"),
-                        }
+                else:
+                    self._track_appointment(
+                        remote.get("appointment_id"),
+                        remote.get("reference_code") or eff_ref,
                     )
+                    if self.active_appointment is not None:
+                        self.active_appointment.update(
+                            {
+                                "id": remote.get("appointment_id") or self.active_appointment.get("id"),
+                                "reference_code": remote.get("reference_code") or eff_ref,
+                                "status": remote.get("status", "rescheduled"),
+                                "doctor_name": remote.get("doctor") or self.active_appointment.get("doctor_name"),
+                                "service": remote.get("service") or self.active_appointment.get("service"),
+                                "requested_time": remote.get("requested_time") or self.active_appointment.get("requested_time"),
+                            }
+                        )
             logger.info(
                 "MODIFIED (remote): agent_id=%s ref=%s ok=%s cancel=%s status=%s",
                 self.cfg.get("agent_id"),
@@ -688,21 +758,44 @@ class ClinicAgent(Agent):
         return "I could not update that appointment right now. Our staff will confirm with you shortly."
 
     @function_tool
-    async def send_whatsapp_confirmation(
-        self, context: RunContext, phone: str, message: str
+    async def request_whatsapp_confirmation(
+        self, context: RunContext, reference_code: str = "", phone: str = ""
     ) -> str:
-        """Send a WhatsApp confirmation after a successful booking."""
-        if os.getenv("WHATSAPP_ENABLED", "false").lower() != "true":
-            return "Failed: WhatsApp is not connected. Tell the caller staff will confirm."
+        """Record that the caller wants their confirmed appointment details & reference number sent to WhatsApp once the call ends.
 
-        norm_phone = normalize_phone(phone)
-        remote = await self._post_booking_api(
-            {"action": "send_whatsapp_confirmation", "phone": norm_phone, "message": message}
-        )
-        if remote and "message" in remote:
-            return str(remote["message"])
+        Args:
+            reference_code: Optional appointment reference number (uses the active appointment in this call if omitted).
+            phone: Optional caller phone number (uses the verified phone in this call if omitted).
+        """
+        eff_appt_id = (self.active_appointment or {}).get("id") or ""
+        eff_ref = (reference_code or (self.active_appointment or {}).get("reference_code") or "").strip()
+        eff_phone = normalize_phone(phone or (self.active_appointment or {}).get("verified_phone") or "")
 
-        return "Failed: WhatsApp API is not configured."
+        payload: dict = {"action": "request_whatsapp_confirmation"}
+        if eff_appt_id:
+            payload["appointment_id"] = eff_appt_id
+        if eff_ref:
+            payload["reference_code"] = eff_ref
+        if eff_phone:
+            payload["phone"] = eff_phone
+
+        remote = await self._post_booking_api(payload)
+        if remote:
+            if remote.get("ok"):
+                self._track_appointment(
+                    remote.get("appointment_id") or eff_appt_id or None,
+                    remote.get("reference_code") or eff_ref or None,
+                )
+            if "message" in remote:
+                return str(remote["message"])
+        return "I have noted your request for WhatsApp confirmation, and our clinic staff will make sure you receive your details."
+
+    @function_tool
+    async def send_whatsapp_confirmation(
+        self, context: RunContext, phone: str = "", message: str = ""
+    ) -> str:
+        """Queue a WhatsApp confirmation to be sent automatically after the call ends."""
+        return await self.request_whatsapp_confirmation(context, phone=phone)
 
 
 # ---------------------------------------------------------------------------
@@ -793,7 +886,15 @@ async def entrypoint(ctx: JobContext):
         )
         return
 
-    await session.start(agent=ClinicAgent(clinic_cfg), room=ctx.room)
+    clinic_agent = ClinicAgent(clinic_cfg)
+
+    async def _on_shutdown(reason: str = "") -> None:
+        logger.info("Voice call shutdown triggered (reason=%s); running post-call backend hooks.", reason or "normal")
+        await clinic_agent.notify_call_ended()
+
+    ctx.add_shutdown_callback(_on_shutdown)
+
+    await session.start(agent=clinic_agent, room=ctx.room)
 
     await session.generate_reply(
         instructions=(

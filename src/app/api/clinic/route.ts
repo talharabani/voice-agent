@@ -50,7 +50,23 @@ export async function PUT(request: Request) {
       .single();
 
     if (error && isMissingColumnError(error)) {
-      // Graceful fallback if migration 008_multitenant_clinic_config.sql is not yet applied
+      // First fallback: migration 010_whatsapp_post_call_and_source.sql not yet applied
+      const { auto_send_whatsapp: _autoWa, ...payloadWithout010 } = fullPayload;
+      const fallback010 = await supabaseAdmin
+        .from('clinic_profiles')
+        .upsert(payloadWithout010)
+        .select()
+        .single();
+      if (!fallback010.error) {
+        return NextResponse.json({
+          clinic: fallback010.data,
+          warning:
+            'Clinic settings were saved. Run supabase/010_whatsapp_post_call_and_source.sql in Supabase to enable the clinic-wide automatic WhatsApp policy toggle.',
+        });
+      }
+      if (!isMissingColumnError(fallback010.error)) throw fallback010.error;
+
+      // Second fallback: migration 008_multitenant_clinic_config.sql not yet applied
       const { clinic_name, address, phone, opening_hours, timezone } = parsed.data;
       const fallback = await supabaseAdmin
         .from('clinic_profiles')
@@ -61,7 +77,7 @@ export async function PUT(request: Request) {
       return NextResponse.json({
         clinic: fallback.data,
         warning:
-          'Basic clinic details were saved. Run supabase/008_multitenant_clinic_config.sql in Supabase to persist services, slot duration, booking rules, and staff notification settings.',
+          'Basic clinic details were saved. Run supabase/008_multitenant_clinic_config.sql and supabase/010_whatsapp_post_call_and_source.sql in Supabase to persist extended clinic settings.',
       });
     }
 

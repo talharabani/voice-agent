@@ -64,4 +64,5 @@ export const clinicSchema = z.object({
     .nullable()
     .optional()
     .refine(v => !v || isSafeHttpsWebhook(v), 'Enter a valid public HTTPS webhook URL'),
+  auto_send_whatsapp: z.boolean().optional().default(false),
 });

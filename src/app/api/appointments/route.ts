@@ -4,7 +4,15 @@ import { z } from "zod";
 import { ApiError, apiErrorResponse, requireApiUser } from "@/lib/api-helpers";
 import { supabaseAdmin } from "@/lib/supabase/admin";
 import { loadClinicDirectory } from "@/lib/clinic-directory";
-import { notifyClinicStaff, sendAppointmentConfirmation } from "@/lib/whatsapp";
+import { computeAppointmentStats, safeClinicTimezone } from "@/lib/appointment-stats";
+import { notifyClinicStaff, sendAppointmentConfirmation, whatsappConfigured } from "@/lib/whatsapp";
+
+function isMissingColumnError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = (error as { code?: string }).code;
+  const msg = String((error as { message?: string }).message ?? "");
+  return code === "42703" || code === "PGRST204" || /column .* does not exist|schema cache/i.test(msg);
+}
 
 const createAppointmentSchema = z.object({
   customer_name: z.string().trim().min(1, "Patient name is required").max(160),
@@ -21,22 +29,63 @@ const createAppointmentSchema = z.object({
 });
 
 /**
- * GET /api/appointments — the user's appointments, newest first.
+ * GET /api/appointments — the tenant's appointments, newest first, with clinic-timezone-aware stats.
  */
 export async function GET() {
   try {
     const user = await requireApiUser();
 
-    const { data, error } = await supabaseAdmin
-      .from("appointments")
-      .select("*, agents(name)")
-      .eq("user_id", user.id)
-      .order("created_at", { ascending: false })
-      .limit(500);
+    const [apptRes, clinicRes] = await Promise.all([
+      supabaseAdmin
+        .from("appointments")
+        .select("*, agents(name)")
+        .eq("user_id", user.id)
+        .order("created_at", { ascending: false })
+        .limit(500),
+      supabaseAdmin
+        .from("clinic_profiles")
+        .select("clinic_name, timezone, auto_send_whatsapp")
+        .eq("user_id", user.id)
+        .maybeSingle(),
+    ]);
 
-    if (error) throw error;
+    if (apptRes.error) throw apptRes.error;
 
-    return NextResponse.json({ appointments: data });
+    let clinicMeta = clinicRes.data as {
+      clinic_name?: string | null;
+      timezone?: string | null;
+      auto_send_whatsapp?: boolean | null;
+    } | null;
+
+    // Graceful fallback if migration 010 (auto_send_whatsapp) is not yet applied
+    if (clinicRes.error && isMissingColumnError(clinicRes.error)) {
+      const legacyClinic = await supabaseAdmin
+        .from("clinic_profiles")
+        .select("clinic_name, timezone")
+        .eq("user_id", user.id)
+        .maybeSingle();
+      clinicMeta = legacyClinic.data ?? null;
+    } else if (clinicRes.error) {
+      throw clinicRes.error;
+    }
+
+    const appointments = apptRes.data ?? [];
+    const timezone = safeClinicTimezone(clinicMeta?.timezone);
+    const stats = computeAppointmentStats(appointments, timezone);
+
+    return NextResponse.json(
+      {
+        appointments,
+        clinic: {
+          clinic_name: clinicMeta?.clinic_name ?? null,
+          timezone,
+          auto_send_whatsapp: Boolean(clinicMeta?.auto_send_whatsapp),
+        },
+        whatsappConfigured: whatsappConfigured(),
+        stats,
+      },
+      { headers: { "Cache-Control": "no-store" } }
+    );
   } catch (err) {
     return apiErrorResponse(err);
   }
@@ -86,26 +135,41 @@ export async function POST(req: Request) {
     const scheduledDate = new Date(input.scheduled_at);
     const requestedTime = `${scheduledDate.getFullYear()}-${String(scheduledDate.getMonth() + 1).padStart(2, "0")}-${String(scheduledDate.getDate()).padStart(2, "0")} ${String(scheduledDate.getHours()).padStart(2, "0")}:${String(scheduledDate.getMinutes()).padStart(2, "0")}`;
 
-    const { data: created, error: insertError } = await supabaseAdmin
+    const baseInsert = {
+      user_id: user.id,
+      agent_id: agentRes.data.id,
+      doctor_id: doctorRes.data.id,
+      doctor_name: doctorRes.data.name,
+      requested_doctor: doctorRes.data.name,
+      customer_name: input.customer_name,
+      customer_phone: input.customer_phone,
+      service: input.service,
+      patient_concern: input.patient_concern || input.service,
+      scheduled_at: scheduledDate.toISOString(),
+      requested_time: requestedTime,
+      status: input.status,
+      booking_source: "manual_dashboard" as const,
+      whatsapp_consent: input.whatsapp_consent,
+      whatsapp_status: input.status === "confirmed" && input.whatsapp_consent ? "queued" : "not_requested",
+      call_summary: `Manually scheduled in dashboard\nService: ${input.service}\nDoctor: ${doctorRes.data.name}`,
+    };
+
+    let { data: created, error: insertError } = await supabaseAdmin
       .from("appointments")
-      .insert({
-        user_id: user.id,
-        agent_id: agentRes.data.id,
-        doctor_id: doctorRes.data.id,
-        doctor_name: doctorRes.data.name,
-        requested_doctor: doctorRes.data.name,
-        customer_name: input.customer_name,
-        customer_phone: input.customer_phone,
-        service: input.service,
-        patient_concern: input.patient_concern || input.service,
-        scheduled_at: scheduledDate.toISOString(),
-        requested_time: requestedTime,
-        status: input.status,
-        whatsapp_consent: input.whatsapp_consent,
-        call_summary: `Manually scheduled in dashboard\nService: ${input.service}\nDoctor: ${doctorRes.data.name}`,
-      })
+      .insert(baseInsert)
       .select("*")
       .single();
+
+    if (insertError && isMissingColumnError(insertError)) {
+      const { booking_source: _bs, ...fallbackInsert } = baseInsert;
+      const fallback = await supabaseAdmin
+        .from("appointments")
+        .insert(fallbackInsert)
+        .select("*")
+        .single();
+      created = fallback.data;
+      insertError = fallback.error;
+    }
 
     if (insertError) {
       if (insertError.code === "23505") {

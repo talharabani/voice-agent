@@ -100,6 +100,7 @@ const bookingActionSchema = z.discriminatedUnion('action', [
     time: z.string().min(1).max(40),
     service: z.string().max(160).optional().default(''),
     reason: z.string().max(500).optional().default(''),
+    whatsapp_requested: z.boolean().optional().default(false),
   }),
   z.object({
     action: z.literal('lookup_appointment'),
@@ -120,10 +121,24 @@ const bookingActionSchema = z.discriminatedUnion('action', [
     reason: z.string().max(500).optional().default(''),
   }),
   z.object({
+    action: z.literal('request_whatsapp_confirmation'),
+    agent_id: z.string().uuid(),
+    appointment_id: z.string().uuid().optional(),
+    reference_code: z.string().max(40).optional().default(''),
+    phone: z.string().max(40).optional().default(''),
+  }),
+  z.object({
+    action: z.literal('call_ended'),
+    agent_id: z.string().uuid(),
+    appointment_ids: z.array(z.string().uuid()).max(20).optional().default([]),
+    reference_codes: z.array(z.string().max(40)).max(20).optional().default([]),
+  }),
+  z.object({
     action: z.literal('send_whatsapp_confirmation'),
     agent_id: z.string().uuid(),
     phone: z.string().min(4).max(40),
     message: z.string().min(1).max(1000),
+    reference_code: z.string().max(40).optional().default(''),
   }),
 ]);
 
@@ -531,6 +546,7 @@ export async function POST(request: Request) {
         note: input.reason || 'Modified by verified caller via voice agent',
       };
 
+      const shouldRequeueWhatsapp = Boolean(existing.whatsapp_consent || directory.clinic?.auto_send_whatsapp);
       const updatePayload = {
         doctor_id: canonicalDoctor?.id ?? existing.doctor_id,
         doctor_name: doctorName,
@@ -540,6 +556,13 @@ export async function POST(request: Request) {
         scheduled_at: slot.scheduledAtIso,
         status: newStatus,
         modification_history: [...prevHistory, historyEntry],
+        ...(shouldRequeueWhatsapp && existing.whatsapp_status !== 'sending'
+          ? {
+              whatsapp_status: 'queued',
+              whatsapp_message_id: null,
+              whatsapp_error: null,
+            }
+          : {}),
         updated_at: new Date().toISOString(),
       };
 
@@ -689,6 +712,7 @@ export async function POST(request: Request) {
 
       // 5. Persist appointment strictly under agent.user_id (DB trigger assigns unique APT-YYYY-NNNNN)
       const normPhone = normalizePhone(input.phone);
+      const shouldQueueWhatsapp = Boolean(input.whatsapp_requested || directory.clinic?.auto_send_whatsapp);
       const baseInsert = {
         user_id: agent.user_id,
         agent_id: agent.id,
@@ -702,7 +726,9 @@ export async function POST(request: Request) {
         patient_concern: input.reason || resolvedService,
         service: resolvedService,
         status: 'confirmed' as const,
-        whatsapp_consent: false,
+        booking_source: 'ai_voice_call' as const,
+        whatsapp_consent: Boolean(input.whatsapp_requested),
+        whatsapp_status: shouldQueueWhatsapp ? 'queued' : 'not_requested',
         call_summary: [
           `Service: ${resolvedService}`,
           `Requested doctor: ${doctorName}`,
@@ -716,7 +742,7 @@ export async function POST(request: Request) {
       const { data: appt, error: insertError } = await supabaseAdmin
         .from('appointments')
         .insert(baseInsert)
-        .select('id, reference_code, customer_name, customer_phone, service, doctor_name, requested_time, patient_concern, status')
+        .select('id, reference_code, customer_name, customer_phone, service, doctor_name, requested_time, patient_concern, status, whatsapp_status')
         .single();
 
       let savedAppt: {
@@ -729,6 +755,7 @@ export async function POST(request: Request) {
         requested_time: string | null;
         patient_concern: string | null;
         status: string;
+        whatsapp_status?: string;
       } | null = appt;
 
       if (insertError) {
@@ -739,13 +766,25 @@ export async function POST(request: Request) {
           });
         }
         if (isMissingColumnError(insertError)) {
+          const { booking_source: _bs, ...fallbackInsert } = baseInsert;
           const fallback = await supabaseAdmin
             .from('appointments')
-            .insert(baseInsert)
-            .select('id, customer_name, customer_phone, service, doctor_name, requested_time, patient_concern, status')
+            .insert(fallbackInsert)
+            .select('id, reference_code, customer_name, customer_phone, service, doctor_name, requested_time, patient_concern, status, whatsapp_status')
             .single();
-          if (fallback.error) throw fallback.error;
-          savedAppt = fallback.data;
+          if (fallback.error && isMissingColumnError(fallback.error)) {
+            const legacyFallback = await supabaseAdmin
+              .from('appointments')
+              .insert(fallbackInsert)
+              .select('id, customer_name, customer_phone, service, doctor_name, requested_time, patient_concern, status')
+              .single();
+            if (legacyFallback.error) throw legacyFallback.error;
+            savedAppt = legacyFallback.data;
+          } else if (fallback.error) {
+            throw fallback.error;
+          } else {
+            savedAppt = fallback.data;
+          }
         } else {
           throw insertError;
         }
@@ -757,7 +796,7 @@ export async function POST(request: Request) {
       // 6. Notify designated clinic staff ONLY after database creation succeeded
       const staffNotify = await notifyClinicStaff({
         clinic: directory.clinic,
-        appointment: savedAppt,
+        appointment: { ...savedAppt, reference_code: referenceCode },
       });
 
       return NextResponse.json({
@@ -768,42 +807,190 @@ export async function POST(request: Request) {
         service: resolvedService,
         doctor: doctorName,
         requested_time: slot.normalizedTime,
+        whatsapp_queued: shouldQueueWhatsapp,
+        whatsapp_configured: whatsappConfigured(),
         staff_notified: staffNotify.whatsappSent || staffNotify.webhookSent,
-        message: `Success: appointment booked. Appointment reference number is ${referenceCode}. Tell the caller their reference number clearly so they can use it if they need to reschedule or change their appointment later.`,
+        message: `Success: appointment booked and confirmed. Appointment reference number is ${referenceCode}. Tell the caller their reference number clearly so they can use it if they need to reschedule or change their appointment later.${shouldQueueWhatsapp ? (whatsappConfigured() ? ' Their WhatsApp confirmation is queued and will be sent automatically right after this call ends.' : ' WhatsApp confirmation was requested, though automatic WhatsApp API is not yet enabled for this clinic.') : ''}`,
       });
     }
 
-    // Existing send_whatsapp_confirmation action (preserved untouched for backward compatibility)
-    const normPhone = normalizePhone(input.phone);
-    if (!whatsappConfigured()) {
+    // -----------------------------------------------------------------------
+    // RECORD WHATSAPP CONFIRMATION REQUEST (QUEUED FOR POST-CALL DISPATCH)
+    // -----------------------------------------------------------------------
+    if (input.action === 'request_whatsapp_confirmation' || input.action === 'send_whatsapp_confirmation') {
+      const normalizedRef = input.reference_code ? normalizeReferenceCode(input.reference_code) : null;
+      const normPhone = input.phone ? normalizePhone(input.phone) : '';
+      let target: { id: string; reference_code?: string | null; status: string; whatsapp_status: string } | null = null;
+
+      if (input.action === 'request_whatsapp_confirmation' && input.appointment_id) {
+        const { data } = await supabaseAdmin
+          .from('appointments')
+          .select('id, reference_code, status, whatsapp_status')
+          .eq('user_id', agent.user_id)
+          .eq('id', input.appointment_id)
+          .maybeSingle();
+        target = data;
+      }
+
+      if (!target && normalizedRef) {
+        const { data } = await supabaseAdmin
+          .from('appointments')
+          .select('id, reference_code, status, whatsapp_status')
+          .eq('user_id', agent.user_id)
+          .eq('reference_code', normalizedRef)
+          .maybeSingle();
+        target = data;
+      }
+
+      if (!target && normPhone) {
+        const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+        const { data } = await supabaseAdmin
+          .from('appointments')
+          .select('id, reference_code, status, whatsapp_status')
+          .eq('user_id', agent.user_id)
+          .eq('agent_id', agent.id)
+          .eq('customer_phone', normPhone)
+          .in('status', ['confirmed', 'rescheduled'])
+          .gte('created_at', oneHourAgo)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        target = data;
+      }
+
+      if (!target) {
+        return NextResponse.json({
+          ok: false,
+          message: 'No confirmed appointment was found yet to send on WhatsApp. Please confirm the booking first.',
+        });
+      }
+
+      if (!['confirmed', 'rescheduled'].includes(target.status)) {
+        return NextResponse.json({
+          ok: false,
+          message: 'The appointment is not confirmed yet, so WhatsApp confirmation cannot be queued.',
+        });
+      }
+
+      const alreadySent = ['sending', 'accepted', 'sent', 'delivered', 'read'].includes(target.whatsapp_status);
+      const nextStatus = alreadySent ? target.whatsapp_status : 'queued';
+
+      const { error: queueErr } = await supabaseAdmin
+        .from('appointments')
+        .update({
+          whatsapp_consent: true,
+          ...(alreadySent ? {} : { whatsapp_status: nextStatus, whatsapp_error: null }),
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', target.id)
+        .eq('user_id', agent.user_id);
+
+      if (queueErr) throw queueErr;
+
+      const configured = whatsappConfigured();
       return NextResponse.json({
-        ok: false,
-        message: 'Failed: WhatsApp is not connected. Tell the caller staff will confirm.',
+        ok: true,
+        appointment_id: target.id,
+        reference_code: target.reference_code ?? normalizedRef,
+        whatsapp_status: nextStatus,
+        whatsapp_configured: configured,
+        message: alreadySent
+          ? 'Your WhatsApp confirmation has already been dispatched for this appointment.'
+          : configured
+            ? 'WhatsApp confirmation is queued and will be sent automatically right after this call ends.'
+            : 'I have noted your request for WhatsApp confirmation, though automated WhatsApp delivery is not yet connected for this clinic so our staff will follow up if needed.',
       });
     }
 
-    const { data: recentAppt } = await supabaseAdmin
-      .from('appointments')
-      .select('id')
-      .eq('user_id', agent.user_id)
-      .eq('agent_id', agent.id)
-      .eq('customer_phone', normPhone)
-      .order('created_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
+    // -----------------------------------------------------------------------
+    // POST-CALL BACKEND DISPATCH (triggered reliably by LiveKit worker on call end)
+    // -----------------------------------------------------------------------
+    if (input.action === 'call_ended') {
+      const directory = await loadClinicDirectory(agent.user_id);
+      const clinicAutoSend = Boolean(directory.clinic?.auto_send_whatsapp);
 
-    if (!recentAppt) {
+      const candidateMap = new Map<
+        string,
+        { id: string; reference_code?: string | null; status: string; whatsapp_consent: boolean; whatsapp_status: string }
+      >();
+
+      if (input.appointment_ids.length > 0) {
+        const { data } = await supabaseAdmin
+          .from('appointments')
+          .select('id, reference_code, status, whatsapp_consent, whatsapp_status')
+          .eq('user_id', agent.user_id)
+          .in('id', input.appointment_ids)
+          .in('status', ['confirmed', 'rescheduled']);
+        for (const row of data ?? []) candidateMap.set(row.id, row);
+      }
+
+      const normalizedRefs = input.reference_codes
+        .map((c) => normalizeReferenceCode(c))
+        .filter((c): c is string => Boolean(c));
+
+      if (normalizedRefs.length > 0) {
+        const { data } = await supabaseAdmin
+          .from('appointments')
+          .select('id, reference_code, status, whatsapp_consent, whatsapp_status')
+          .eq('user_id', agent.user_id)
+          .in('reference_code', normalizedRefs)
+          .in('status', ['confirmed', 'rescheduled']);
+        for (const row of data ?? []) candidateMap.set(row.id, row);
+      }
+
+      const processed: Array<{
+        appointment_id: string;
+        reference_code: string | null;
+        sent: boolean;
+        skipped?: boolean;
+        status: string;
+        error?: string | null;
+      }> = [];
+
+      for (const appt of candidateMap.values()) {
+        const shouldSend = Boolean(
+          appt.whatsapp_consent || clinicAutoSend || appt.whatsapp_status === 'queued'
+        );
+        if (!shouldSend) {
+          processed.push({
+            appointment_id: appt.id,
+            reference_code: appt.reference_code ?? null,
+            sent: false,
+            skipped: true,
+            status: appt.whatsapp_status,
+          });
+          continue;
+        }
+        try {
+          const result = await sendAppointmentConfirmation(appt.id, agent.user_id, {
+            postCall: true,
+          });
+          processed.push({
+            appointment_id: appt.id,
+            reference_code: appt.reference_code ?? null,
+            sent: result.sent,
+            skipped: result.skipped,
+            status: result.status,
+            error: result.error ?? null,
+          });
+        } catch (err) {
+          processed.push({
+            appointment_id: appt.id,
+            reference_code: appt.reference_code ?? null,
+            sent: false,
+            status: 'failed',
+            error: err instanceof Error ? err.message : 'WhatsApp dispatch error',
+          });
+        }
+      }
+
       return NextResponse.json({
-        ok: false,
-        message: 'Failed: no matching appointment found to confirm.',
+        ok: true,
+        processed,
       });
     }
 
-    await sendAppointmentConfirmation(recentAppt.id, agent.user_id);
-    return NextResponse.json({
-      ok: true,
-      message: 'Success: confirmation sent.',
-    });
+    return NextResponse.json({ ok: false, message: 'Unsupported action.' }, { status: 400 });
   } catch (error) {
     return apiErrorResponse(error);
   }
