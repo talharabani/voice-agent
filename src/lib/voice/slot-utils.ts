@@ -9,14 +9,17 @@ export function getSlotMinutes(): number {
 
 export function resolveSlotDurationMinutes({
   service,
+  doctorServiceDuration,
   doctor,
   clinic,
 }: {
   service?: ClinicService | null;
+  doctorServiceDuration?: number | null;
   doctor?: PublicDoctor | null;
   clinic?: ClinicProfileRow | null;
 }): number {
   const candidate =
+    doctorServiceDuration ??
     service?.duration_minutes ??
     doctor?.slot_duration_minutes ??
     clinic?.default_slot_minutes ??
@@ -208,6 +211,59 @@ export type SlotValidationResult =
   | { ok: true; normalizedTime: string; scheduledAtIso: string; slotStartMs: number; slotMinutes: number }
   | { ok: false; message: string };
 
+function parseTimeRanges(text: string | null | undefined): Array<{ start: number; end: number }> {
+  if (!text?.trim()) return [];
+  const ranges: Array<{ start: number; end: number }> = [];
+  const regex = /(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:-|to|–)\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/gi;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    let sh = Number(match[1]);
+    const sm = Number(match[2] ?? 0);
+    const sMer = match[3]?.toLowerCase();
+    let eh = Number(match[4]);
+    const em = Number(match[5] ?? 0);
+    const eMer = match[6]?.toLowerCase();
+    if (sMer === 'pm' && sh < 12) sh += 12;
+    if (sMer === 'am' && sh === 12) sh = 0;
+    if (eMer === 'pm' && eh < 12) eh += 12;
+    else if (eMer === 'am' && eh === 12) eh = 0;
+    else if (!eMer && eh <= sh && eh < 12) eh += 12;
+    const start = sh * 60 + sm;
+    const end = eh * 60 + em;
+    if (end > start) ranges.push({ start, end });
+  }
+  return ranges;
+}
+
+function overlapsBreak(slotStartMin: number, slotMinutes: number, breakTimes: string | null | undefined): boolean {
+  const breaks = parseTimeRanges(breakTimes);
+  if (!breaks.length) return false;
+  const slotEndMin = slotStartMin + slotMinutes;
+  return breaks.some((b) => slotStartMin < b.end && slotEndMin > b.start);
+}
+
+function isOutsideDoctorWorkingDays(
+  weekday: typeof WEEKDAYS[number],
+  workingDays: string[] | null | undefined
+): boolean {
+  if (!workingDays || !workingDays.length) return false;
+  const normalized = workingDays.map((d) => d.trim().slice(0, 3).toLowerCase());
+  return !normalized.includes(weekday);
+}
+
+function parseExplicitStartEnd(
+  startTime: string | null | undefined,
+  endTime: string | null | undefined
+): { openMinutes: number; closeMinutes: number } | null {
+  const sm = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(startTime?.trim() ?? '');
+  const em = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(endTime?.trim() ?? '');
+  if (!sm || !em) return null;
+  const openMinutes = Number(sm[1]) * 60 + Number(sm[2]);
+  const closeMinutes = Number(em[1]) * 60 + Number(em[2]);
+  if (closeMinutes <= openMinutes) return null;
+  return { openMinutes, closeMinutes };
+}
+
 export function validateSlotRequest({
   date,
   time,
@@ -215,6 +271,10 @@ export function validateSlotRequest({
   clinicHours,
   offDays,
   doctorAvailability,
+  workingDays,
+  startTime,
+  endTime,
+  breakTimes,
   slotMinutes = DEFAULT_SLOT_MINUTES,
 }: {
   date: string;
@@ -223,6 +283,10 @@ export function validateSlotRequest({
   clinicHours?: string | null;
   offDays?: string | null;
   doctorAvailability?: string | null;
+  workingDays?: string[] | null;
+  startTime?: string | null;
+  endTime?: string | null;
+  breakTimes?: string | null;
   slotMinutes?: number;
 }): SlotValidationResult {
   const scheduledUtc = zonedDateTimeToUtc(date.trim(), time.trim(), timezone);
@@ -243,22 +307,35 @@ export function validateSlotRequest({
   const weekdayIndex = new Date(Date.UTC(Number(date.slice(0, 4)), Number(date.slice(5, 7)) - 1, Number(date.slice(8, 10)))).getUTCDay();
   const weekday = WEEKDAYS[weekdayIndex];
   const offDayMatch = Boolean(offDays && new RegExp(`\\b${weekday}[a-z]*\\b`, 'i').test(offDays));
-  if (offDayMatch || isWeekdayClosed(weekday, clinicHours) || isWeekdayClosed(weekday, doctorAvailability)) {
+  if (
+    offDayMatch ||
+    isOutsideDoctorWorkingDays(weekday, workingDays) ||
+    isWeekdayClosed(weekday, clinicHours) ||
+    isWeekdayClosed(weekday, doctorAvailability)
+  ) {
     return {
       ok: false,
-      message: 'The clinic or doctor is closed on that day. Please pick another day.',
+      message: 'The clinic or doctor is not available on that day. Please pick another day.',
     };
   }
 
   const [hh, mm] = time.trim().split(':').map(Number);
   const totalMinutes = hh * 60 + mm;
-  const { openMinutes, closeMinutes } = parseWorkingHours(doctorAvailability || clinicHours);
+  const { openMinutes, closeMinutes } =
+    parseExplicitStartEnd(startTime, endTime) ?? parseWorkingHours(doctorAvailability || clinicHours);
   if (totalMinutes < openMinutes || totalMinutes + slotMinutes > closeMinutes) {
     const openStr = `${String(Math.floor(openMinutes / 60)).padStart(2, '0')}:${String(openMinutes % 60).padStart(2, '0')}`;
     const closeStr = `${String(Math.floor(closeMinutes / 60)).padStart(2, '0')}:${String(closeMinutes % 60).padStart(2, '0')}`;
     return {
       ok: false,
       message: `That time is outside working hours (${openStr} to ${closeStr}). Please choose a time within working hours.`,
+    };
+  }
+
+  if (overlapsBreak(totalMinutes, slotMinutes, breakTimes)) {
+    return {
+      ok: false,
+      message: `That time falls during the doctor's scheduled break (${breakTimes}). Please pick another slot.`,
     };
   }
 
@@ -286,9 +363,12 @@ export function checkSlotOverlap(
   targetStartMs: number,
   slotMinutes: number,
   timezone: string,
-  excludeAppointmentId?: string
+  excludeAppointmentId?: string,
+  maxPerSlot = 1
 ): boolean {
   const windowMs = slotMinutes * 60_000;
+  const capacity = Math.max(1, Number(maxPerSlot) || 1);
+  let overlappingCount = 0;
   for (const row of existingRows) {
     if (excludeAppointmentId && row.id === excludeAppointmentId) continue;
     let existingMs: number | null = null;
@@ -303,7 +383,8 @@ export function checkSlotOverlap(
       }
     }
     if (existingMs !== null && Math.abs(existingMs - targetStartMs) < windowMs) {
-      return true;
+      overlappingCount++;
+      if (overlappingCount >= capacity) return true;
     }
   }
   return false;
@@ -318,7 +399,12 @@ export function findAvailableSlotsForDate({
   clinicHours,
   offDays,
   doctorAvailability,
+  workingDays,
+  startTime,
+  endTime,
+  breakTimes,
   slotMinutes = DEFAULT_SLOT_MINUTES,
+  maxPerSlot = 1,
   existingRows,
   excludeAppointmentId,
   maxSlots = 12,
@@ -328,7 +414,12 @@ export function findAvailableSlotsForDate({
   clinicHours?: string | null;
   offDays?: string | null;
   doctorAvailability?: string | null;
+  workingDays?: string[] | null;
+  startTime?: string | null;
+  endTime?: string | null;
+  breakTimes?: string | null;
   slotMinutes?: number;
+  maxPerSlot?: number;
   existingRows: Array<{ id?: string; scheduled_at: string | null; requested_time: string | null }>;
   excludeAppointmentId?: string;
   maxSlots?: number;
@@ -342,21 +433,30 @@ export function findAvailableSlotsForDate({
   ).getUTCDay();
   const weekday = WEEKDAYS[weekdayIndex];
   const offDayMatch = Boolean(offDays && new RegExp(`\\b${weekday}[a-z]*\\b`, 'i').test(offDays));
-  if (offDayMatch || isWeekdayClosed(weekday, clinicHours) || isWeekdayClosed(weekday, doctorAvailability)) {
-    return { ok: false, message: 'The clinic or doctor is closed on that day.' };
+  if (
+    offDayMatch ||
+    isOutsideDoctorWorkingDays(weekday, workingDays) ||
+    isWeekdayClosed(weekday, clinicHours) ||
+    isWeekdayClosed(weekday, doctorAvailability)
+  ) {
+    return { ok: false, message: 'The clinic or doctor is not available on that day.' };
   }
 
-  const { openMinutes, closeMinutes } = parseWorkingHours(doctorAvailability || clinicHours);
+  const { openMinutes, closeMinutes } =
+    parseExplicitStartEnd(startTime, endTime) ?? parseWorkingHours(doctorAvailability || clinicHours);
   const nowMs = Date.now();
   const slots: string[] = [];
 
   for (let mins = openMinutes; mins + slotMinutes <= closeMinutes; mins += slotMinutes) {
+    if (overlapsBreak(mins, slotMinutes, breakTimes)) continue;
     const hh = String(Math.floor(mins / 60)).padStart(2, '0');
     const mm = String(mins % 60).padStart(2, '0');
     const timeStr = `${hh}:${mm}`;
     const dt = zonedDateTimeToUtc(date.trim(), timeStr, timezone);
     if (!dt || dt.getTime() <= nowMs) continue;
-    if (checkSlotOverlap(existingRows, dt.getTime(), slotMinutes, timezone, excludeAppointmentId)) {
+    if (
+      checkSlotOverlap(existingRows, dt.getTime(), slotMinutes, timezone, excludeAppointmentId, maxPerSlot)
+    ) {
       continue;
     }
     slots.push(timeStr);

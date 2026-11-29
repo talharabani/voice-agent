@@ -122,11 +122,25 @@ export function doctorOffersService(
     };
   }
 
+  // If the doctor explicitly configured this service in services_offered, allow immediately
+  const doctorServices = doctor.services_offered ?? [];
+  if (
+    doctorServices.some((s) => {
+      const n = s.name.toLowerCase();
+      return n === lowerService || n.includes(lowerService) || lowerService.includes(n);
+    })
+  ) {
+    return { ok: true };
+  }
+
   // Build doctor's capability corpus strictly from their published clinic profile
   const docCorpus = [
+    doctor.title ?? '',
     doctor.specialty,
+    ...(doctor.additional_specialties ?? []),
     doctor.description,
     ...doctor.concern_keywords,
+    ...doctorServices.map((s) => s.name),
   ]
     .join(' ')
     .toLowerCase();

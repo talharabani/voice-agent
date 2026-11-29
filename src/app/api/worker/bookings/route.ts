@@ -19,6 +19,7 @@ import {
   normalizeReferenceCode,
   verifyCallerPhone,
 } from '@/lib/voice/appointment-ref';
+import { findDoctorService, resolveDoctorFee } from '@/lib/voice/doctor-fees';
 import type { AppointmentModification } from '@/types/database';
 
 function normalizePhone(raw: string): string {
@@ -74,12 +75,22 @@ function extractDateAndTime(requestedTime: string | null, scheduledAt: string | 
 
 const bookingActionSchema = z.discriminatedUnion('action', [
   z.object({
+    action: z.literal('get_doctor_fee'),
+    agent_id: z.string().uuid(),
+    doctor: z.string().min(1).max(160),
+    service: z.string().max(160).optional().default(''),
+    visit_type: z.enum(['initial', 'followup']).optional().default('initial'),
+    consultation_mode: z.enum(['in_person', 'online']).optional().default('in_person'),
+  }),
+  z.object({
     action: z.literal('check_availability'),
     agent_id: z.string().uuid(),
     doctor: z.string().min(1).max(160),
     date: z.string().min(1).max(40),
     time: z.string().min(1).max(40),
     service: z.string().max(160).optional().default(''),
+    visit_type: z.enum(['initial', 'followup']).optional().default('initial'),
+    consultation_mode: z.enum(['in_person', 'online']).optional().default('in_person'),
     exclude_reference_code: z.string().max(40).optional().default(''),
   }),
   z.object({
@@ -88,6 +99,7 @@ const bookingActionSchema = z.discriminatedUnion('action', [
     doctor: z.string().min(1).max(160),
     date: z.string().min(1).max(40),
     service: z.string().max(160).optional().default(''),
+    consultation_mode: z.enum(['in_person', 'online']).optional().default('in_person'),
     exclude_reference_code: z.string().max(40).optional().default(''),
   }),
   z.object({
@@ -100,6 +112,8 @@ const bookingActionSchema = z.discriminatedUnion('action', [
     time: z.string().min(1).max(40),
     service: z.string().max(160).optional().default(''),
     reason: z.string().max(500).optional().default(''),
+    visit_type: z.enum(['initial', 'followup']).optional().default('initial'),
+    consultation_mode: z.enum(['in_person', 'online']).optional().default('in_person'),
     whatsapp_requested: z.boolean().optional().default(false),
   }),
   z.object({
@@ -162,6 +176,63 @@ export async function POST(request: Request) {
 
     if (agentError) throw agentError;
     if (!agent) throw new ApiError('Active agent not found.', 404);
+
+    // -----------------------------------------------------------------------
+    // GET DOCTOR CONSULTATION FEE (strictly clinic-configured, never invented)
+    // -----------------------------------------------------------------------
+    if (input.action === 'get_doctor_fee') {
+      const directory = await loadClinicDirectory(agent.user_id);
+      const doctorMatch = matchClinicDoctor(input.doctor, directory.doctors);
+      if (!doctorMatch.ok || !doctorMatch.doctor) {
+        return NextResponse.json({
+          ok: false,
+          configured: false,
+          message: doctorMatch.ok
+            ? 'No doctors are configured for this clinic yet. Our staff can confirm fees for you.'
+            : doctorMatch.message,
+        });
+      }
+
+      const doctor = doctorMatch.doctor;
+      if (input.service.trim()) {
+        const compat = doctorOffersService(doctor, input.service.trim(), directory.services);
+        if (!compat.ok) {
+          return NextResponse.json({ ok: false, configured: false, message: compat.message });
+        }
+      }
+
+      if (input.consultation_mode === 'online' && doctor.supports_online === false) {
+        return NextResponse.json({
+          ok: true,
+          configured: false,
+          doctor: doctor.name,
+          supports_online: false,
+          message: `${doctor.name} currently offers in-person consultations only at this clinic.`,
+        });
+      }
+
+      const fee = resolveDoctorFee({
+        doctor,
+        clinicServices: directory.services,
+        serviceName: input.service,
+        visitType: input.visit_type,
+        consultationMode: input.consultation_mode,
+      });
+
+      return NextResponse.json({
+        ok: true,
+        doctor: doctor.name,
+        specialty: doctor.specialty,
+        configured: fee.configured,
+        fee: fee.formatted,
+        currency: fee.currency,
+        breakdown: fee.breakdown,
+        followup_rules: doctor.followup_rules || '',
+        supports_in_person: doctor.supports_in_person ?? true,
+        supports_online: doctor.supports_online ?? false,
+        message: fee.message + (doctor.followup_rules ? ` Note: ${doctor.followup_rules}` : ''),
+      });
+    }
 
     // -----------------------------------------------------------------------
     // LOOKUP EXISTING APPOINTMENT (strictly tenant-scoped + caller phone verified)
@@ -253,8 +324,28 @@ export async function POST(request: Request) {
 
       const doctorName = canonicalDoctor?.name ?? input.doctor.trim();
       const timezone = directory.clinic?.timezone || agent.timezone || 'Asia/Karachi';
+      const matchedDocService = canonicalDoctor
+        ? findDoctorService(canonicalDoctor, resolvedService)
+        : null;
+      if (canonicalDoctor) {
+        if (input.consultation_mode === 'online' && canonicalDoctor.supports_online === false) {
+          return NextResponse.json({
+            ok: false,
+            slots: [],
+            message: `${doctorName} offers in-person consultations only at this clinic.`,
+          });
+        }
+        if (input.consultation_mode === 'in_person' && canonicalDoctor.supports_in_person === false) {
+          return NextResponse.json({
+            ok: false,
+            slots: [],
+            message: `${doctorName} offers online consultations only at this clinic.`,
+          });
+        }
+      }
       const slotMinutes = resolveSlotDurationMinutes({
         service: serviceMatch.service,
+        doctorServiceDuration: matchedDocService?.duration_minutes,
         doctor: canonicalDoctor,
         clinic: directory.clinic,
       });
@@ -289,7 +380,12 @@ export async function POST(request: Request) {
         clinicHours: directory.clinic?.opening_hours,
         offDays: directory.clinic?.off_days,
         doctorAvailability: canonicalDoctor?.availability,
+        workingDays: canonicalDoctor?.working_days,
+        startTime: canonicalDoctor?.start_time,
+        endTime: canonicalDoctor?.end_time,
+        breakTimes: canonicalDoctor?.break_times,
         slotMinutes,
+        maxPerSlot: canonicalDoctor?.max_appointments_per_slot ?? 1,
         existingRows: existingRows ?? [],
         excludeAppointmentId: excludeId,
       });
@@ -634,13 +730,47 @@ export async function POST(request: Request) {
       }
 
       const timezone = directory.clinic?.timezone || agent.timezone || 'Asia/Karachi';
+      const matchedDocService = canonicalDoctor
+        ? findDoctorService(canonicalDoctor, resolvedService)
+        : null;
+
+      if (canonicalDoctor) {
+        if (input.consultation_mode === 'online' && canonicalDoctor.supports_online === false) {
+          return NextResponse.json({
+            ok: false,
+            available: false,
+            message: `${doctorName} currently offers in-person consultations only at this clinic.`,
+          });
+        }
+        if (input.consultation_mode === 'in_person' && canonicalDoctor.supports_in_person === false) {
+          return NextResponse.json({
+            ok: false,
+            available: false,
+            message: `${doctorName} currently offers online consultations only at this clinic.`,
+          });
+        }
+        if (
+          matchedDocService?.mode &&
+          matchedDocService.mode !== 'both' &&
+          matchedDocService.mode !== input.consultation_mode
+        ) {
+          const onlyLabel = matchedDocService.mode === 'in_person' ? 'in-person' : 'online';
+          return NextResponse.json({
+            ok: false,
+            available: false,
+            message: `${matchedDocService.name} with ${doctorName} is available ${onlyLabel} only.`,
+          });
+        }
+      }
+
       const slotMinutes = resolveSlotDurationMinutes({
         service: serviceMatch.service,
+        doctorServiceDuration: matchedDocService?.duration_minutes,
         doctor: canonicalDoctor,
         clinic: directory.clinic,
       });
 
-      // 3. Validate slot against clinic hours, off_days, doctor availability, and duration
+      // 3. Validate slot against clinic hours, off_days, doctor working days, start/end, breaks, and duration
       const slot = validateSlotRequest({
         date: input.date,
         time: input.time,
@@ -648,12 +778,26 @@ export async function POST(request: Request) {
         clinicHours: directory.clinic?.opening_hours,
         offDays: directory.clinic?.off_days,
         doctorAvailability: canonicalDoctor?.availability,
+        workingDays: canonicalDoctor?.working_days,
+        startTime: canonicalDoctor?.start_time,
+        endTime: canonicalDoctor?.end_time,
+        breakTimes: canonicalDoctor?.break_times,
         slotMinutes,
       });
 
       if (!slot.ok) {
         return NextResponse.json({ ok: false, available: false, message: slot.message });
       }
+
+      const resolvedFee = canonicalDoctor
+        ? resolveDoctorFee({
+            doctor: canonicalDoctor,
+            clinicServices: directory.services,
+            serviceName: resolvedService,
+            visitType: input.visit_type,
+            consultationMode: input.consultation_mode,
+          })
+        : null;
 
       let excludeId: string | undefined;
       if (input.action === 'check_availability' && input.exclude_reference_code) {
@@ -687,19 +831,27 @@ export async function POST(request: Request) {
         slot.slotStartMs,
         slot.slotMinutes,
         timezone,
-        excludeId
+        excludeId,
+        canonicalDoctor?.max_appointments_per_slot ?? 1
       );
 
       if (input.action === 'check_availability') {
+        const feeNote =
+          resolvedFee?.configured && resolvedFee.formatted
+            ? ` Consultation fee: ${resolvedFee.formatted}.`
+            : '';
         return NextResponse.json({
           ok: true,
           available: !hasOverlap,
           slot_minutes: slot.slotMinutes,
           doctor: doctorName,
           service: resolvedService,
+          visit_type: input.visit_type,
+          consultation_mode: input.consultation_mode,
+          quoted_fee: resolvedFee?.configured ? resolvedFee.formatted : null,
           message: hasOverlap
             ? 'That slot is already taken. Offer another time.'
-            : `Available (${slot.slotMinutes}-minute slot with ${doctorName}).`,
+            : `Available (${slot.slotMinutes}-minute ${input.consultation_mode === 'online' ? 'online' : 'in-person'} slot with ${doctorName}).${feeNote}`,
         });
       }
 
@@ -713,6 +865,7 @@ export async function POST(request: Request) {
       // 5. Persist appointment strictly under agent.user_id (DB trigger assigns unique APT-YYYY-NNNNN)
       const normPhone = normalizePhone(input.phone);
       const shouldQueueWhatsapp = Boolean(input.whatsapp_requested || directory.clinic?.auto_send_whatsapp);
+      const quotedFee = resolvedFee?.configured ? resolvedFee.formatted : null;
       const baseInsert = {
         user_id: agent.user_id,
         agent_id: agent.id,
@@ -727,16 +880,24 @@ export async function POST(request: Request) {
         service: resolvedService,
         status: 'confirmed' as const,
         booking_source: 'ai_voice_call' as const,
+        visit_type: input.visit_type,
+        consultation_mode: input.consultation_mode,
+        quoted_fee: quotedFee,
         whatsapp_consent: Boolean(input.whatsapp_requested),
         whatsapp_status: shouldQueueWhatsapp ? 'queued' : 'not_requested',
         call_summary: [
           `Service: ${resolvedService}`,
           `Requested doctor: ${doctorName}`,
+          `Visit type: ${input.visit_type === 'followup' ? 'Follow-up' : 'Initial consultation'}`,
+          `Mode: ${input.consultation_mode === 'online' ? 'Online' : 'In-person'}`,
+          quotedFee ? `Fee: ${quotedFee}` : null,
           `Duration: ${slot.slotMinutes} minutes`,
           `Concern: ${input.reason || resolvedService}`,
           `Scheduled time: ${slot.normalizedTime}`,
           'Booked via LiveKit voice worker',
-        ].join('\n'),
+        ]
+          .filter(Boolean)
+          .join('\n'),
       };
 
       const { data: appt, error: insertError } = await supabaseAdmin
@@ -766,24 +927,37 @@ export async function POST(request: Request) {
           });
         }
         if (isMissingColumnError(insertError)) {
-          const { booking_source: _bs, ...fallbackInsert } = baseInsert;
-          const fallback = await supabaseAdmin
+          // Fallback 1: migration 011 (visit_type, consultation_mode, quoted_fee) not yet applied
+          const { visit_type: _vt, consultation_mode: _cm, quoted_fee: _qf, ...insertWithout011 } = baseInsert;
+          const fallback011 = await supabaseAdmin
             .from('appointments')
-            .insert(fallbackInsert)
+            .insert(insertWithout011)
             .select('id, reference_code, customer_name, customer_phone, service, doctor_name, requested_time, patient_concern, status, whatsapp_status')
             .single();
-          if (fallback.error && isMissingColumnError(fallback.error)) {
-            const legacyFallback = await supabaseAdmin
+          if (!fallback011.error) {
+            savedAppt = fallback011.data;
+          } else if (isMissingColumnError(fallback011.error)) {
+            const { booking_source: _bs, ...fallbackInsert } = insertWithout011;
+            const fallback = await supabaseAdmin
               .from('appointments')
               .insert(fallbackInsert)
-              .select('id, customer_name, customer_phone, service, doctor_name, requested_time, patient_concern, status')
+              .select('id, reference_code, customer_name, customer_phone, service, doctor_name, requested_time, patient_concern, status, whatsapp_status')
               .single();
-            if (legacyFallback.error) throw legacyFallback.error;
-            savedAppt = legacyFallback.data;
-          } else if (fallback.error) {
-            throw fallback.error;
+            if (fallback.error && isMissingColumnError(fallback.error)) {
+              const legacyFallback = await supabaseAdmin
+                .from('appointments')
+                .insert(fallbackInsert)
+                .select('id, customer_name, customer_phone, service, doctor_name, requested_time, patient_concern, status')
+                .single();
+              if (legacyFallback.error) throw legacyFallback.error;
+              savedAppt = legacyFallback.data;
+            } else if (fallback.error) {
+              throw fallback.error;
+            } else {
+              savedAppt = fallback.data;
+            }
           } else {
-            savedAppt = fallback.data;
+            throw fallback011.error;
           }
         } else {
           throw insertError;

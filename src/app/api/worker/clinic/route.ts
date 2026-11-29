@@ -4,6 +4,11 @@ import { apiErrorResponse, ApiError } from '@/lib/api-helpers';
 import { requireWorkerSecret } from '@/lib/worker-auth';
 import { supabaseAdmin } from '@/lib/supabase/admin';
 import { loadClinicDirectory } from '@/lib/clinic-directory';
+import {
+  buildDoctorAvailabilitySummary,
+  buildDoctorFeeSummary,
+  formatFeeAmount,
+} from '@/lib/voice/doctor-fees';
 
 const querySchema = z.object({
   agent_id: z.string().uuid(),
@@ -63,19 +68,51 @@ export async function GET(request: Request) {
     const langCode = String(agent.language || 'ur').split('-')[0].toLowerCase();
     const defaultSlotMinutes = clinic?.default_slot_minutes ?? 30;
 
-    const doctors = directory.doctors.map((d) => ({
-      id: d.id,
-      name: d.name,
-      speciality: d.specialty,
-      qualifications: d.qualifications || '',
-      experience_years: d.experience_years ?? 0,
-      fee: d.consultation_fee?.trim() || 'Confirm at clinic',
-      availability: d.availability || timings,
-      slot_duration_minutes: d.slot_duration_minutes ?? defaultSlotMinutes,
-      languages: d.languages ?? [],
-      concern_keywords: d.concern_keywords ?? [],
-      description: d.description || '',
-    }));
+    const doctors = directory.doctors.map((d) => {
+      const currency = (d.fee_currency || 'PKR').toUpperCase();
+      const initialFeeFmt = formatFeeAmount(d.initial_consultation_fee, currency);
+      const followupFeeFmt = formatFeeAmount(d.followup_fee, currency);
+      const onlineFeeFmt = formatFeeAmount(d.online_consultation_fee, currency);
+      const availSummary = buildDoctorAvailabilitySummary(d) || timings;
+      return {
+        id: d.id,
+        name: d.name,
+        title: d.title || '',
+        speciality: d.specialty,
+        additional_specialties: d.additional_specialties ?? [],
+        qualifications: d.qualifications || '',
+        certifications: d.certifications || '',
+        experience_years: d.experience_years ?? 0,
+        fee_currency: currency,
+        fee: initialFeeFmt || (d.consultation_fee?.trim() || ''),
+        initial_consultation_fee: initialFeeFmt,
+        followup_fee: followupFeeFmt,
+        online_consultation_fee: onlineFeeFmt,
+        fee_summary: buildDoctorFeeSummary(d),
+        services_offered: (d.services_offered ?? []).map((s) => ({
+          name: s.name,
+          fee: formatFeeAmount(s.fee, currency),
+          followup_fee: formatFeeAmount(s.followup_fee, currency),
+          duration_minutes: s.duration_minutes ?? d.slot_duration_minutes ?? defaultSlotMinutes,
+          mode: s.mode || 'both',
+        })),
+        availability: availSummary,
+        working_days: d.working_days ?? [],
+        start_time: d.start_time || '',
+        end_time: d.end_time || '',
+        break_times: d.break_times || '',
+        supports_in_person: d.supports_in_person ?? true,
+        supports_online: d.supports_online ?? false,
+        slot_duration_minutes: d.slot_duration_minutes ?? defaultSlotMinutes,
+        max_appointments_per_slot: d.max_appointments_per_slot ?? 1,
+        followup_rules: d.followup_rules || '',
+        cancellation_policy: d.cancellation_policy || '',
+        booking_restrictions: d.booking_restrictions || '',
+        languages: d.languages ?? [],
+        concern_keywords: d.concern_keywords ?? [],
+        description: d.description || '',
+      };
+    });
 
     const doctorById = new Map(doctors.map((d) => [d.id, d.name]));
     const configuredServices = directory.services.map((s) => ({

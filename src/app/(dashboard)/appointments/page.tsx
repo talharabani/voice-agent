@@ -1487,6 +1487,21 @@ export default function AppointmentsPage() {
                             <MessageCircle className="size-2.5" />
                             WA: {waLabel}
                           </span>
+                          {appointment.visit_type === "followup" && (
+                            <span className="rounded-full border border-brand-border bg-brand-bg px-2 py-0.5 font-data text-[10px] text-brand-text">
+                              Follow-up
+                            </span>
+                          )}
+                          {appointment.consultation_mode === "online" && (
+                            <span className="rounded-full border border-[#5D859B]/50 bg-[#E4EEF3] px-2 py-0.5 font-data text-[10px] font-medium text-[#2B5368]">
+                              Online
+                            </span>
+                          )}
+                          {appointment.quoted_fee && (
+                            <span className="rounded-full border border-[#7E9B76]/50 bg-[#E6EFE2] px-2 py-0.5 font-data text-[10px] font-medium text-[#2F4D34]">
+                              {appointment.quoted_fee}
+                            </span>
+                          )}
                         </div>
 
                         <p className="text-xs text-brand-muted">

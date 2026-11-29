@@ -61,6 +61,18 @@ export type BookingSource =
   | "manual_dashboard"
   | "legacy_voice_call";
 
+export type VisitType = "initial" | "followup";
+export type ConsultationMode = "in_person" | "online";
+
+export type DoctorServiceFee = {
+  id: string;
+  name: string;
+  fee: number | null;
+  followup_fee?: number | null;
+  duration_minutes?: number | null;
+  mode?: "both" | "in_person" | "online";
+};
+
 export type AppointmentStatus =
   | "requested"
   | "pending"
@@ -112,6 +124,9 @@ export type AppointmentRow = {
   whatsapp_sent_at: string | null;
   whatsapp_retry_count?: number;
   booking_source?: BookingSource | string | null;
+  visit_type?: VisitType | string | null;
+  consultation_mode?: ConsultationMode | string | null;
+  quoted_fee?: string | null;
   requested_doctor: string | null;
   patient_concern: string | null;
   call_summary: string | null;
@@ -133,14 +148,32 @@ export type DoctorRow = {
   id: string;
   user_id: string;
   name: string;
+  title?: string;
   specialty: string;
+  additional_specialties?: string[];
   qualifications: string;
+  certifications?: string;
   experience_years: number;
   description: string;
   photo_url: string | null;
   availability: string;
+  working_days?: string[];
+  start_time?: string;
+  end_time?: string;
+  break_times?: string;
+  supports_in_person?: boolean;
+  supports_online?: boolean;
+  fee_currency?: string;
+  initial_consultation_fee?: number | null;
+  followup_fee?: number | null;
+  online_consultation_fee?: number | null;
+  services_offered?: DoctorServiceFee[];
   consultation_fee?: string;
   slot_duration_minutes?: number | null;
+  max_appointments_per_slot?: number;
+  followup_rules?: string;
+  cancellation_policy?: string;
+  booking_restrictions?: string;
   languages: string[];
   concern_keywords: string[];
   is_active: boolean;
