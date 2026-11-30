@@ -360,3 +360,86 @@ test('full booking -> verification (varied phone formats) -> cross-clinic block 
   assert.equal(recheckOldSlot.body.ok, true);
   assert.equal(recheckOldSlot.body.available, true);
 });
+
+test('duplicate book_appointment is idempotent and check_availability returns real alternative_slots when slot is taken', async () => {
+  const { callApi, appointments } = createHarness();
+
+  // First booking succeeds
+  const first = await callApi({
+    action: 'book_appointment',
+    agent_id: AGENT_A,
+    name: 'Hina Tariq',
+    phone: '03005554444',
+    doctor: 'Dr. Ahmed',
+    date: '2027-06-09',
+    time: '4:00 p.m.',
+    service: 'Dental Consultation',
+  });
+  assert.equal(first.status, 200);
+  assert.equal(first.body.ok, true);
+  assert.equal(appointments.length, 1);
+
+  // Exact duplicate retry by same caller returns idempotent confirmation instead of failing "slot already taken"
+  const dup = await callApi({
+    action: 'book_appointment',
+    agent_id: AGENT_A,
+    name: 'Hina Tariq',
+    phone: '+923005554444',
+    doctor: 'Dr. Ahmed',
+    date: '2027-06-09',
+    time: '16:00:00',
+    service: 'Dental Consultation',
+  });
+  assert.equal(dup.status, 200);
+  assert.equal(dup.body.ok, true);
+  assert.equal(dup.body.idempotent, true);
+  assert.equal(dup.body.reference_code, first.body.reference_code);
+  assert.equal(appointments.length, 1);
+
+  // Another caller checking the same booked slot gets available=false + real alternative_slots
+  const takenCheck = await callApi({
+    action: 'check_availability',
+    agent_id: AGENT_A,
+    doctor: 'Dr. Ahmed',
+    date: '2027-06-09',
+    time: '4 PM',
+    service: 'Dental Consultation',
+  });
+  assert.equal(takenCheck.status, 200);
+  assert.equal(takenCheck.body.ok, true);
+  assert.equal(takenCheck.body.available, false);
+  assert.ok(Array.isArray(takenCheck.body.alternative_slots));
+  assert.ok(takenCheck.body.alternative_slots.length > 0);
+  assert.ok(!takenCheck.body.alternative_slots.includes('16:00'));
+});
+
+test('matchClinicService matches skin consultation to a Dermatologist via clinical synonyms', () => {
+  const { matchClinicService, resolveTimeInput } = load('src/lib/voice/slot-utils.ts');
+  const directory = {
+    clinic: { clinic_name: 'SKIN AESTHETIC' },
+    doctors: [
+      {
+        id: 'doc-skin-1',
+        name: 'Dr. Abdullah',
+        specialty: 'Dermatologist',
+        additional_specialties: [],
+        services_offered: [],
+        concern_keywords: [],
+        description: '',
+      },
+    ],
+    services: [
+      { id: 'svc-acne', name: 'Acne Treatment', category: 'Dermatology', description: '', fee: 'PKR 3,000', duration_minutes: 30, doctor_ids: [] },
+    ],
+  };
+
+  const matched = matchClinicService('skin consultation', directory.services, directory.doctors);
+  assert.equal(matched.ok, true, 'Should match skin consultation to Dermatology clinic');
+
+  const rejected = matchClinicService('cardiology surgery', directory.services, directory.doctors);
+  assert.equal(rejected.ok, false, 'Should still reject unrelated services not offered by clinic');
+
+  assert.equal(resolveTimeInput('16:00:00'), '16:00');
+  assert.equal(resolveTimeInput('4:00 p.m.'), '16:00');
+  assert.equal(resolveTimeInput('around 4 pm'), '16:00');
+});

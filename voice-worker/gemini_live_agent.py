@@ -34,7 +34,7 @@ async def entrypoint(ctx: JobContext):
             voice=os.getenv("GEMINI_VOICE", "Puck"),
             api_key=os.getenv("GOOGLE_API_KEY"),
             api_version=os.getenv("GEMINI_API_VERSION") or "v1beta",
-            temperature=0.6,
+            temperature=0.45,
         ),
         allow_interruptions=True,
     )
@@ -63,8 +63,8 @@ async def entrypoint(ctx: JobContext):
 
     await session.generate_reply(
         instructions=(
-            f"Greet the caller in one short sentence: 'Hi, I'm {clinic_cfg['agent_name']} "
-            f"from {clinic_cfg['clinic_name']}. How can I help you?'"
+            f"Say one short warm greeting and wait for the caller: "
+            f"'Hi, I'm {clinic_cfg['agent_name']} from {clinic_cfg['clinic_name']}. How can I help you today?'"
         )
     )
 

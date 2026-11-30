@@ -955,7 +955,7 @@ export async function POST(request: Request) {
       // 4. Check tenant-scoped appointment conflicts for this doctor
       const query = supabaseAdmin
         .from('appointments')
-        .select('id, scheduled_at, requested_time')
+        .select('id, reference_code, customer_phone, status, created_at, scheduled_at, requested_time')
         .eq('user_id', agent.user_id)
         .neq('status', 'cancelled');
 
@@ -979,30 +979,79 @@ export async function POST(request: Request) {
           resolvedFee?.configured && resolvedFee.formatted
             ? ` Consultation fee: ${resolvedFee.formatted}.`
             : '';
+        let altSlots: string[] = [];
+        if (hasOverlap) {
+          const alt = findAvailableSlotsForDate({
+            date: resolvedDate,
+            timezone,
+            clinicHours: directory.clinic?.opening_hours,
+            offDays: directory.clinic?.off_days,
+            doctorAvailability: canonicalDoctor?.availability,
+            workingDays: canonicalDoctor?.working_days,
+            startTime: canonicalDoctor?.start_time,
+            endTime: canonicalDoctor?.end_time,
+            breakTimes: canonicalDoctor?.break_times,
+            slotMinutes: slot.slotMinutes,
+            maxPerSlot: canonicalDoctor?.max_appointments_per_slot ?? 1,
+            existingRows: existingRows ?? [],
+            excludeAppointmentId: excludeId,
+          });
+          if (alt.ok) altSlots = alt.slots.slice(0, 5);
+        }
         return NextResponse.json({
           ok: true,
           available: !hasOverlap,
           slot_minutes: slot.slotMinutes,
           doctor: doctorName,
           service: resolvedService,
+          date: resolvedDate,
+          time: resolvedTime,
           visit_type: input.visit_type,
           consultation_mode: input.consultation_mode,
           quoted_fee: resolvedFee?.configured ? resolvedFee.formatted : null,
+          alternative_slots: altSlots,
           message: hasOverlap
-            ? 'That slot is already taken. Offer another time.'
-            : `Available (${slot.slotMinutes}-minute ${input.consultation_mode === 'online' ? 'online' : 'in-person'} slot with ${doctorName}).${feeNote}`,
+            ? altSlots.length > 0
+              ? `That slot (${slot.normalizedTime}) is already booked with ${doctorName}. Available times on ${resolvedDate}: ${altSlots.join(', ')}.`
+              : `That slot (${slot.normalizedTime}) is already booked with ${doctorName} and no other slots remain on ${resolvedDate}. Offer another day.`
+            : `Available (${slot.slotMinutes}-minute ${input.consultation_mode === 'online' ? 'online' : 'in-person'} slot with ${doctorName} on ${resolvedDate} at ${resolvedTime}).${feeNote}`,
         });
       }
 
+      const normPhone = normalizePhone(input.phone);
+
+      // Idempotency guard: if the exact same caller already booked this doctor + slot within the last 5 minutes,
+      // return the existing confirmed booking instead of falsely failing a duplicate tool call.
       if (hasOverlap) {
+        const fiveMinAgoMs = Date.now() - 5 * 60 * 1000;
+        const duplicateOwn = (existingRows ?? []).find((row) => {
+          const createdMs = row.created_at ? Date.parse(row.created_at) : 0;
+          const sameSlot =
+            row.requested_time === slot.normalizedTime ||
+            (row.scheduled_at && Math.abs(Date.parse(row.scheduled_at) - slot.slotStartMs) < 60_000);
+          return sameSlot && createdMs >= fiveMinAgoMs && verifyCallerPhone(row.customer_phone, normPhone);
+        });
+        if (duplicateOwn) {
+          const existingRef = duplicateOwn.reference_code || '';
+          return NextResponse.json({
+            ok: true,
+            idempotent: true,
+            appointment_id: duplicateOwn.id,
+            reference_code: existingRef,
+            status: duplicateOwn.status || 'confirmed',
+            service: resolvedService,
+            doctor: doctorName,
+            requested_time: slot.normalizedTime,
+            message: `Already confirmed: your appointment with ${doctorName} on ${slot.normalizedTime} is booked.${existingRef ? ` Your 5-digit reference number is ${existingRef}.` : ''}`,
+          });
+        }
         return NextResponse.json({
           ok: false,
-          message: 'Failed: slot already taken.',
+          message: `That slot (${slot.normalizedTime}) is already taken for ${doctorName}. Please offer another available time.`,
         });
       }
 
       // 5. Persist appointment strictly under agent.user_id with clinic-unique 5-digit reference_code
-      const normPhone = normalizePhone(input.phone);
       const shouldQueueWhatsapp = Boolean(input.whatsapp_requested || directory.clinic?.auto_send_whatsapp);
       const quotedFee = resolvedFee?.configured ? resolvedFee.formatted : null;
       const fiveDigitCode = await allocateUniqueFiveDigitCode(agent.user_id);

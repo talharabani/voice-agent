@@ -99,13 +99,18 @@ export function resolveDateInput(
 }
 
 /**
- * Normalize 24-hour ("16:00", "9:30") or 12-hour ("4 PM", "4:30 pm", "11 am") time inputs to HH:MM.
+ * Normalize 24-hour ("16:00", "16:00:00", "9:30") or 12-hour ("4 PM", "4pm", "4:30 p.m.") time inputs to HH:MM.
  */
 export function resolveTimeInput(rawTime: string | null | undefined): string | null {
   const trimmed = (rawTime ?? '').trim();
   if (!trimmed) return null;
 
-  const m = /^(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?$/i.exec(trimmed);
+  const cleaned = trimmed
+    .replace(/\b(?:at|around|about|roughly)\b/gi, '')
+    .replace(/\bo['’]?clock\b/gi, '')
+    .trim();
+
+  const m = /^(\d{1,2})(?:[:.](\d{2})(?::\d{2})?)?\s*(a\.?m\.?|p\.?m\.?)?$/i.exec(cleaned);
   if (!m) return null;
 
   let hour = Number(m[1]);
@@ -188,16 +193,45 @@ export function matchClinicService(
   });
   if (partial) return { ok: true, service: partial, label: partial.name };
 
-  // Also allow matching against an active doctor's published specialty or concern keywords within this clinic
+  // Also allow matching against an active doctor's published specialty, services, concern keywords, or standard clinical synonym stems
+  const synonymPairs: Array<[RegExp, RegExp]> = [
+    [/\b(skin|acne|eczema|rash|pigment|laser|facial|aesthetic|prp|hair|dermat)\w*/i, /\b(dermat|skin|aesthet|cosmet|hair)\w*/i],
+    [/\b(dental|teeth|tooth|whiten|braces|root\s*canal|scaling)\w*/i, /\b(dent|ortho|oral)\w*/i],
+    [/\b(brain|spine|nerve|neuro|migraine)\w*/i, /\b(neuro|spine)\w*/i],
+    [/\b(heart|cardio|bp|blood\s*pressure)\w*/i, /\b(cardio|heart)\w*/i],
+    [/\b(child|kid|baby|pediat|paediat)\w*/i, /\b(pediat|paediat|child)\w*/i],
+    [/\b(eye|vision|cataract|ophthalm)\w*/i, /\b(ophthalm|eye|optom)\w*/i],
+    [/\b(bone|joint|knee|fracture|orthop)\w*/i, /\b(orthop|bone|joint)\w*/i],
+  ];
+
   const doctorSpecialtyMatch = doctors.find((d) => {
+    const corpus = [
+      d.specialty,
+      ...(d.additional_specialties ?? []),
+      ...(d.services_offered ?? []).map((s) => s.name),
+      ...d.concern_keywords,
+    ]
+      .join(' ')
+      .toLowerCase();
     const specKey = normalizeTextKey(d.specialty);
-    return (
-      (specKey && (specKey.includes(target) || target.includes(specKey))) ||
+    if (specKey && (specKey.includes(target) || target.includes(specKey))) return true;
+    if (
       d.concern_keywords.some((kw) => {
         const kwKey = normalizeTextKey(kw);
         return kwKey && (kwKey.includes(target) || target.includes(kwKey));
       })
-    );
+    ) {
+      return true;
+    }
+    if (
+      (d.services_offered ?? []).some((s) => {
+        const sKey = normalizeTextKey(s.name);
+        return sKey && (sKey.includes(target) || target.includes(sKey));
+      })
+    ) {
+      return true;
+    }
+    return synonymPairs.some(([reqRe, docRe]) => reqRe.test(trimmed) && docRe.test(corpus));
   });
   if (doctorSpecialtyMatch) {
     return { ok: true, service: null, label: trimmed };
