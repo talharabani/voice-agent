@@ -18,7 +18,7 @@ from livekit.agents import (
 )
 from livekit.plugins import google
 
-from agent import CLINIC, ClinicAgent, DegradedClinicAgent, build_prompt, load_clinic_for_room  # noqa: F401 (reused from agent.py)
+from agent import CLINIC, ClinicAgent, DegradedClinicAgent, attach_transcript_recorder, build_prompt, load_clinic_for_room  # noqa: F401 (reused from agent.py)
 
 load_dotenv()
 logger = logging.getLogger("clinic-gemini-live")
@@ -50,11 +50,12 @@ async def entrypoint(ctx: JobContext):
         )
         return
 
-    clinic_agent = ClinicAgent(clinic_cfg)
+    clinic_agent = ClinicAgent(clinic_cfg, room_name=str(getattr(ctx.room, "name", "") or ""))
+    attach_transcript_recorder(session, clinic_agent)
 
     async def _on_shutdown(reason: str = "") -> None:
         logger.info("Gemini Live call shutdown triggered (reason=%s); running post-call backend hooks.", reason or "normal")
-        await clinic_agent.notify_call_ended()
+        await clinic_agent.notify_call_ended(session)
 
     ctx.add_shutdown_callback(_on_shutdown)
 

@@ -475,13 +475,25 @@ class DegradedClinicAgent(Agent):
 
 
 class ClinicAgent(Agent):
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, room_name: str = ""):
         super().__init__(instructions=build_prompt(cfg))
         self.cfg = cfg
+        self.room_name = room_name
+        self.call_started_at: float = time.time()
+        self.transcript: list[dict[str, str]] = []
         self.active_appointment: dict | None = None
         self.call_appointment_ids: list[str] = []
         self.call_reference_codes: list[str] = []
         self._call_ended_notified: bool = False
+
+    def record_turn(self, role: str, content: str) -> None:
+        text = (content or "").strip()
+        if not text:
+            return
+        norm_role = "assistant" if role in ("assistant", "agent", "model") else "user"
+        if self.transcript and self.transcript[-1]["role"] == norm_role and self.transcript[-1]["content"] == text:
+            return
+        self.transcript.append({"role": norm_role, "content": text[:4000]})
 
     def _track_appointment(self, appt_id: str | None, ref_code: str | None) -> None:
         if appt_id and appt_id not in self.call_appointment_ids:
@@ -489,30 +501,87 @@ class ClinicAgent(Agent):
         if ref_code and ref_code not in self.call_reference_codes:
             self.call_reference_codes.append(ref_code)
 
-    async def notify_call_ended(self) -> None:
-        """Backend-triggered post-call hook: dispatches queued/auto-send WhatsApp confirmations idempotently."""
+    async def notify_call_ended(self, session: AgentSession | None = None) -> None:
+        """Backend-triggered post-call hook: saves call transcript/metrics and dispatches queued WhatsApp confirmations."""
         if self._call_ended_notified:
             return
         self._call_ended_notified = True
-        if not self.call_appointment_ids and not self.call_reference_codes:
+
+        # Fallback: extract any history items from session if live event missed them
+        if not self.transcript and session is not None:
+            try:
+                history = getattr(session, "history", None)
+                items = getattr(history, "items", None) or []
+                for item in items:
+                    role = str(getattr(item, "role", "") or "")
+                    if role not in ("user", "assistant"):
+                        continue
+                    text = getattr(item, "text_content", None)
+                    if callable(text):
+                        text = text()
+                    if not text:
+                        raw_content = getattr(item, "content", None)
+                        if isinstance(raw_content, list):
+                            text = " ".join(str(c) for c in raw_content if isinstance(c, str))
+                        elif isinstance(raw_content, str):
+                            text = raw_content
+                    if text:
+                        self.record_turn(role, str(text))
+            except Exception as exc:
+                logger.debug("Could not extract fallback session history: %s", exc)
+
+        duration_seconds = max(0, int(time.time() - self.call_started_at))
+        if not self.transcript and not self.call_appointment_ids and not self.call_reference_codes and duration_seconds < 3:
             return
         try:
             res = await self._post_booking_api(
                 {
                     "action": "call_ended",
+                    "room_name": self.room_name,
+                    "duration_seconds": duration_seconds,
+                    "transcript": self.transcript[-200:],
                     "appointment_ids": self.call_appointment_ids,
                     "reference_codes": self.call_reference_codes,
                 }
             )
             logger.info(
-                "POST-CALL WHATSAPP DISPATCH | agent_id=%s appointments=%s refs=%s result=%s",
+                "POST-CALL SYNC | agent_id=%s room=%s duration=%ss turns=%d appointments=%s result=%s",
                 self.cfg.get("agent_id"),
+                self.room_name,
+                duration_seconds,
+                len(self.transcript),
                 self.call_appointment_ids,
-                self.call_reference_codes,
                 res,
             )
         except Exception as exc:
-            logger.warning("Post-call WhatsApp dispatch error: %s", exc)
+            logger.warning("Post-call sync error: %s", exc)
+
+
+def attach_transcript_recorder(session: AgentSession, clinic_agent: ClinicAgent) -> None:
+    """Attach LiveKit conversation_item_added listener to capture full call transcript safely."""
+
+    @session.on("conversation_item_added")
+    def _on_conversation_item(ev) -> None:
+        try:
+            item = getattr(ev, "item", None)
+            if item is None:
+                return
+            role = str(getattr(item, "role", "") or "")
+            if role not in ("user", "assistant"):
+                return
+            text = getattr(item, "text_content", None)
+            if callable(text):
+                text = text()
+            if not text:
+                raw_content = getattr(item, "content", None)
+                if isinstance(raw_content, list):
+                    text = " ".join(str(c) for c in raw_content if isinstance(c, str))
+                elif isinstance(raw_content, str):
+                    text = raw_content
+            if text:
+                clinic_agent.record_turn(role, str(text))
+        except Exception as exc:
+            logger.debug("Transcript capture warning: %s", exc)
 
     async def _post_booking_api(self, payload: dict) -> dict | None:
         agent_id = self.cfg.get("agent_id")
@@ -1041,11 +1110,12 @@ async def entrypoint(ctx: JobContext):
         )
         return
 
-    clinic_agent = ClinicAgent(clinic_cfg)
+    clinic_agent = ClinicAgent(clinic_cfg, room_name=str(getattr(ctx.room, "name", "") or ""))
+    attach_transcript_recorder(session, clinic_agent)
 
     async def _on_shutdown(reason: str = "") -> None:
         logger.info("Voice call shutdown triggered (reason=%s); running post-call backend hooks.", reason or "normal")
-        await clinic_agent.notify_call_ended()
+        await clinic_agent.notify_call_ended(session)
 
     ctx.add_shutdown_callback(_on_shutdown)
 

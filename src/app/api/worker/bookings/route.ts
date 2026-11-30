@@ -224,6 +224,18 @@ const bookingActionSchema = z.discriminatedUnion('action', [
   z.object({
     action: z.literal('call_ended'),
     agent_id: z.string().uuid(),
+    room_name: z.string().max(160).optional().default(''),
+    duration_seconds: z.number().int().min(0).max(86400).optional(),
+    transcript: z
+      .array(
+        z.object({
+          role: z.string().max(32),
+          content: z.string().max(4000),
+        })
+      )
+      .max(400)
+      .optional()
+      .default([]),
     appointment_ids: z.array(z.string().uuid()).max(20).optional().default([]),
     reference_codes: z.array(z.string().max(40)).max(20).optional().default([]),
   }),
@@ -1221,6 +1233,9 @@ export async function POST(request: Request) {
 
     // -----------------------------------------------------------------------
     // POST-CALL BACKEND DISPATCH (triggered reliably by LiveKit worker on call end)
+    // 1. Saves call transcript & metrics to `conversations` (+ CRM lead if booked)
+    // 2. Links `conversation_id` onto appointments created/updated in this call
+    // 3. Dispatches queued/auto-send WhatsApp confirmations idempotently
     // -----------------------------------------------------------------------
     if (input.action === 'call_ended') {
       const directory = await loadClinicDirectory(agent.user_id);
@@ -1228,33 +1243,154 @@ export async function POST(request: Request) {
 
       const candidateMap = new Map<
         string,
-        { id: string; reference_code?: string | null; status: string; whatsapp_consent: boolean; whatsapp_status: string }
+        {
+          id: string;
+          reference_code?: string | null;
+          status: string;
+          whatsapp_consent: boolean;
+          whatsapp_status: string;
+          customer_name?: string | null;
+          customer_phone?: string | null;
+          conversation_id?: string | null;
+        }
       >();
 
       if (input.appointment_ids.length > 0) {
         const { data } = await supabaseAdmin
           .from('appointments')
-          .select('id, reference_code, status, whatsapp_consent, whatsapp_status')
+          .select('id, reference_code, status, whatsapp_consent, whatsapp_status, customer_name, customer_phone, conversation_id')
           .eq('user_id', agent.user_id)
-          .in('id', input.appointment_ids)
-          .in('status', ['confirmed', 'rescheduled']);
+          .in('id', input.appointment_ids);
         for (const row of data ?? []) candidateMap.set(row.id, row);
       }
 
       const normalizedRefs = input.reference_codes
-        .map((c) => normalizeReferenceCode(c))
+        .map((c) => normalizeReferenceCode(c) ?? normalizeLegacyReferenceCode(c))
         .filter((c): c is string => Boolean(c));
 
       if (normalizedRefs.length > 0) {
         const { data } = await supabaseAdmin
           .from('appointments')
-          .select('id, reference_code, status, whatsapp_consent, whatsapp_status')
+          .select('id, reference_code, status, whatsapp_consent, whatsapp_status, customer_name, customer_phone, conversation_id')
           .eq('user_id', agent.user_id)
-          .in('reference_code', normalizedRefs)
-          .in('status', ['confirmed', 'rescheduled']);
+          .in('reference_code', normalizedRefs);
         for (const row of data ?? []) candidateMap.set(row.id, row);
       }
 
+      // 1. Persist conversation record for LiveKit calls (idempotent on room_name / call_sid)
+      let conversationId: string | null = null;
+      const normalizedTranscript = input.transcript
+        .map((t) => {
+          const text = t.content.trim();
+          if (!text) return null;
+          const isAgent = t.role === 'assistant' || t.role === 'agent';
+          return {
+            role: isAgent ? 'assistant' : 'user',
+            content: text,
+            speaker: isAgent ? 'agent' : 'caller',
+            text,
+          };
+        })
+        .filter((t): t is { role: string; content: string; speaker: string; text: string } => Boolean(t));
+
+      const hasMeaningfulCall =
+        normalizedTranscript.length > 0 ||
+        candidateMap.size > 0 ||
+        (typeof input.duration_seconds === 'number' && input.duration_seconds >= 3);
+
+      if (hasMeaningfulCall) {
+        const callSid = input.room_name.trim() || null;
+        if (callSid) {
+          const { data: existingConv } = await supabaseAdmin
+            .from('conversations')
+            .select('id')
+            .eq('user_id', agent.user_id)
+            .eq('call_sid', callSid)
+            .maybeSingle();
+          if (existingConv?.id) {
+            conversationId = existingConv.id;
+          }
+        }
+
+        if (!conversationId) {
+          const apptsList = Array.from(candidateMap.values());
+          const hasConfirmed = apptsList.some((a) => a.status === 'confirmed');
+          const hasRescheduled = apptsList.some((a) => a.status === 'rescheduled');
+          const hasCancelled = apptsList.some((a) => a.status === 'cancelled');
+          const allText = normalizedTranscript.map((t) => t.content).join(' ').toLowerCase();
+
+          const intent = hasConfirmed
+            ? 'appointment_booking'
+            : hasRescheduled
+              ? 'appointment_reschedule'
+              : hasCancelled
+                ? 'appointment_cancellation'
+                : /fee|charge|cost|price|fees|کتنی/i.test(allText)
+                  ? 'fee_inquiry'
+                  : 'clinic_inquiry';
+
+          const sentiment =
+            hasConfirmed || hasRescheduled
+              ? 'positive'
+              : hasCancelled
+                ? 'neutral'
+                : 'neutral';
+
+          const leadScore = hasConfirmed
+            ? 92
+            : hasRescheduled
+              ? 82
+              : normalizedTranscript.some((t) => t.role === 'user')
+                ? 62
+                : 35;
+
+          const { data: createdConv, error: convErr } = await supabaseAdmin
+            .from('conversations')
+            .insert({
+              user_id: agent.user_id,
+              agent_id: agent.id,
+              call_sid: callSid,
+              transcript: normalizedTranscript,
+              duration_seconds: input.duration_seconds ?? null,
+              sentiment,
+              lead_score: leadScore,
+              intent,
+              status: 'completed',
+            })
+            .select('id')
+            .single();
+
+          if (!convErr && createdConv?.id) {
+            conversationId = createdConv.id;
+
+            // Link conversation_id to call appointments & record CRM lead if patient details exist
+            for (const appt of apptsList) {
+              if (!appt.conversation_id) {
+                await supabaseAdmin
+                  .from('appointments')
+                  .update({ conversation_id: conversationId })
+                  .eq('id', appt.id)
+                  .eq('user_id', agent.user_id);
+              }
+            }
+
+            const firstLeadAppt = apptsList.find((a) => a.customer_phone || a.customer_name);
+            if (firstLeadAppt) {
+              await supabaseAdmin.from('leads').insert({
+                user_id: agent.user_id,
+                agent_id: agent.id,
+                conversation_id: conversationId,
+                name: firstLeadAppt.customer_name ?? null,
+                phone: firstLeadAppt.customer_phone ?? null,
+                lead_score: leadScore,
+                status: hasConfirmed || hasRescheduled ? 'qualified' : 'new',
+              });
+            }
+          }
+        }
+      }
+
+      // 2. Dispatch post-call WhatsApp confirmations for confirmed/rescheduled bookings
       const processed: Array<{
         appointment_id: string;
         reference_code: string | null;
@@ -1265,6 +1401,7 @@ export async function POST(request: Request) {
       }> = [];
 
       for (const appt of candidateMap.values()) {
+        if (!['confirmed', 'rescheduled'].includes(appt.status)) continue;
         const shouldSend = Boolean(
           appt.whatsapp_consent || clinicAutoSend || appt.whatsapp_status === 'queued'
         );
@@ -1303,6 +1440,7 @@ export async function POST(request: Request) {
 
       return NextResponse.json({
         ok: true,
+        conversation_id: conversationId,
         processed,
       });
     }

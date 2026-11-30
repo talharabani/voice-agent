@@ -9,14 +9,16 @@ export async function GET() {
 
     const { data, error } = await supabaseAdmin
       .from("conversations")
-      .select("*")
+      .select("*, agents(name)")
       .eq("user_id", user.id)
       .order("created_at", { ascending: false })
-      .limit(50);
+      .limit(100);
 
     if (error) throw error;
 
-    return NextResponse.json(data ?? []);
+    return NextResponse.json(data ?? [], {
+      headers: { "Cache-Control": "no-store" },
+    });
   } catch (err) {
     return apiErrorResponse(err);
   }

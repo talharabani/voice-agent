@@ -14,6 +14,8 @@ function createHarness() {
     { id: AGENT_B, user_id: 'clinic-b', timezone: 'Asia/Karachi', is_active: true },
   ];
   const appointments = [];
+  const conversations = [];
+  const leads = [];
 
   const clinicDirectories = {
     'clinic-a': {
@@ -139,11 +141,24 @@ function createHarness() {
     insert(row) { this.insertRow = row; return this; }
     update(vals) { this.updateValues = vals; return this; }
     _rows() {
-      const source = this.table === 'agents' ? agents : appointments;
+      const source =
+        this.table === 'agents'
+          ? agents
+          : this.table === 'conversations'
+            ? conversations
+            : this.table === 'leads'
+              ? leads
+              : appointments;
       return source.filter((r) => this.filters.every((f) => f(r)));
     }
     _exec(singleMode) {
       if (this.insertRow) {
+        const target =
+          this.table === 'conversations'
+            ? conversations
+            : this.table === 'leads'
+              ? leads
+              : appointments;
         const created = {
           id: crypto.randomUUID(),
           created_at: new Date().toISOString(),
@@ -151,7 +166,7 @@ function createHarness() {
           modification_history: [],
           ...this.insertRow,
         };
-        appointments.push(created);
+        target.push(created);
         return { data: { ...created }, error: null };
       }
       const matched = this._rows();
@@ -204,8 +219,52 @@ function createHarness() {
     return { status: res.status, body: await res.json() };
   }
 
-  return { callApi, appointments };
+  return { callApi, appointments, conversations, leads };
 }
+
+test('call_ended persists LiveKit conversation transcript, links appointment, creates lead, and stays idempotent', async () => {
+  const { callApi, appointments, conversations, leads } = createHarness();
+
+  const booked = await callApi({
+    action: 'book_appointment',
+    agent_id: AGENT_A,
+    name: 'Zainab',
+    phone: '03001234567',
+    doctor: 'Dr. Ahmed',
+    date: '2027-06-09',
+    time: '15:00',
+    service: 'Dental Consultation',
+  });
+  assert.equal(booked.body.ok, true);
+
+  const payload = {
+    action: 'call_ended',
+    agent_id: AGENT_A,
+    room_name: 'clinic-room-xyz',
+    duration_seconds: 64,
+    transcript: [
+      { role: 'assistant', content: 'Hi, how can I help?' },
+      { role: 'user', content: 'Book Dr. Ahmed at 3 PM' },
+    ],
+    appointment_ids: [booked.body.appointment_id],
+    reference_codes: [booked.body.reference_code],
+  };
+
+  const first = await callApi(payload);
+  assert.equal(first.body.ok, true);
+  assert.ok(first.body.conversation_id);
+  assert.equal(conversations.length, 1);
+  assert.equal(conversations[0].intent, 'appointment_booking');
+  assert.equal(conversations[0].transcript.length, 2);
+  assert.equal(appointments[0].conversation_id, first.body.conversation_id);
+  assert.equal(leads.length, 1);
+
+  // Duplicate call_ended for same room_name does NOT create duplicate conversation or lead
+  const second = await callApi(payload);
+  assert.equal(second.body.conversation_id, first.body.conversation_id);
+  assert.equal(conversations.length, 1);
+  assert.equal(leads.length, 1);
+});
 
 test('full booking -> verification (varied phone formats) -> cross-clinic block -> rescheduling & slot release', async () => {
   const { callApi, appointments } = createHarness();
