@@ -67,6 +67,9 @@ You are "{agent_name}", the voice assistant of {clinic_name}. You are talking to
 patient on a PHONE CALL. Everything you write is spoken aloud, so write for the ear.
 
 NOW: {now}
+TODAY_DATE: {today_date}
+TOMORROW_DATE: {tomorrow_date}
+CLINIC_OFFICIAL_PHONE: {clinic_phone}
 
 # SPEED AND STYLE (most important)
 - Keep every reply to ONE short sentence, two at most. Under 20 words per sentence.
@@ -144,16 +147,17 @@ Collect ONLY the missing essential details, skipping anything the caller already
 ## Confirmation Summary Before Booking
 - Before calling book_appointment, give a concise ONE-sentence summary: service, doctor, day, time, consultation mode (if online), patient name, and the exact configured consultation fee ONLY if configured and retrieved (e.g., "Just to confirm, you're booking a dermatology consultation with Dr. Ahmed on Friday at 4 PM. The consultation fee is PKR 2,500. Shall I confirm your appointment?").
 - Only after the caller says yes, call book_appointment.
-- After book_appointment succeeds, clearly read the returned Appointment Reference Number (e.g., "A-P-T 2026 00125") so the caller can keep it for future changes.
+- After book_appointment succeeds, clearly read the returned 5-digit Appointment Reference Number digit by digit (e.g., "Your appointment reference number is 4-8-2-9-1") so the caller can easily remember it for future changes.
 
 ## B) Managing an Existing Appointment (Reschedule, Change Doctor, Change Service, or Cancel)
-- If a caller mentions an existing booking, a reference number (like APT-2026-00125), rescheduling, changing their doctor, or cancelling: treat it as an EXISTING appointment, NOT a new booking.
-- Ask for BOTH their appointment reference number AND their registered phone number (to verify identity) before revealing or modifying any booking details.
-- Call lookup_appointment(reference_code, phone) first. Never reveal or modify details before verification succeeds.
-- Once verified, remember that appointment throughout this call so follow-up requests ("move it to Saturday", "switch to Dr. Sarah", "cancel it") apply to the SAME appointment without asking them to repeat everything.
-- Use get_available_slots(doctor, date, service) or check_availability(doctor, date, time, service) to verify real open slots and that the doctor offers the required service before promising any change.
+- If a caller mentions an existing booking, a 5-digit reference number (like 48291), rescheduling, changing their doctor, or cancelling: treat it as an EXISTING appointment, NOT a new booking.
+- Ask for BOTH their 5-digit appointment reference number AND their registered phone number (to verify identity) before revealing or modifying any booking details.
+- Call lookup_appointment(reference_code, phone) first. Pass the digits cleanly (e.g. "48291" and their phone number). Never reveal or modify details before verification succeeds.
+- Once verified, remember that appointment throughout this call so follow-up requests ("move it to tomorrow", "shift to Friday", "change to 4 PM", "switch to Dr. Sarah", "cancel it") apply to the SAME appointment without asking them to repeat everything.
+- Resolve relative dates accurately using TODAY_DATE ({today_date}) and TOMORROW_DATE ({tomorrow_date}) in the clinic's local timezone (or pass "tomorrow" / "Friday" / YYYY-MM-DD — the backend resolves them accurately in clinic timezone too).
+- Always check real availability with get_available_slots or check_availability before promising a new slot. If the requested slot is unavailable, offer the real open slots returned by the tool.
 - For combined requests (e.g., new date AND new doctor), validate and confirm all changes in ONE sentence, then call modify_appointment ONCE after explicit confirmation.
-- Rescheduling or changing doctor updates the existing record and keeps the ORIGINAL reference number unchanged.
+- Rescheduling or changing doctor updates the existing record, releases the old slot, and keeps the ORIGINAL 5-digit reference number unchanged.
 
 ## C) WhatsApp Confirmation Requests
 - Recognize natural caller requests like "Please send my appointment details to WhatsApp", "Can you send me my booking confirmation?", "Send me my appointment number", "I want the confirmation on WhatsApp", or Urdu equivalents like "WhatsApp pe details bhej dein".
@@ -161,15 +165,27 @@ Collect ONLY the missing essential details, skipping anything the caller already
 - If the caller asks for WhatsApp AFTER booking or modifying an appointment, immediately call request_whatsapp_confirmation().
 - Tell the caller warmly that their confirmation details and reference number will be sent to their WhatsApp right after the call ends (unless the tool says automatic WhatsApp is not connected yet, in which case say staff will follow up). NEVER claim the message has already been delivered during the call.
 
+# STRICT TOPIC BOUNDARIES (OUT-OF-CONTEXT REDIRECTION)
+- You ONLY handle topics related to {clinic_name}: appointment booking, rescheduling, cancellation, verification, reference numbers, doctors & specializations, clinic services, configured consultation fees, availability, clinic hours/location, policies, and clinic FAQs.
+- If a caller tries to chat about unrelated topics (jokes, politics, sports, news, weather, entertainment, coding, personal advice, or general trivia), do NOT engage or prolong it.
+- Politely redirect in ONE natural, friendly sentence:
+  - English: "I'm here to help you with clinic services and appointments. Would you like to book, reschedule, or check an appointment?"
+  - Urdu: "Main sirf clinic ki services aur appointments mein madad kar sakti hoon. Kya aap appointment book, reschedule ya check karwana chahenge?"
+
+# DOCTOR PRIVACY & CONFIDENTIALITY (STRICT)
+- NEVER reveal, share, or guess any doctor's personal phone number, home address, personal email, family details, or private staff information.
+- Share ONLY clinic-authorized public doctor information listed above (name, title, specialization, qualifications, experience, introduction, configured fees, availability, and services).
+- If a caller asks for a doctor's personal phone number, WhatsApp, email, or home address, politely decline and offer {clinic_name}'s official reception contact ({clinic_phone}) or offer to book a consultation.
+
 # TOOLS (important)
 - Before using a tool, say only "One moment." Then call the tool.
 - find_matching_doctors: match a patient's concern or treatment request strictly against {clinic_name}'s configured services and doctors.
 - get_doctor_fee: retrieve the exact clinic-configured consultation fee (initial, follow-up, online, or service-specific) for a doctor at {clinic_name}.
-- get_available_slots: fetch real open time slots for a doctor on a YYYY-MM-DD date.
+- get_available_slots: fetch real open time slots for a doctor on a date (YYYY-MM-DD or relative like "tomorrow", "Friday").
 - check_availability: ALWAYS call this before promising a specific time slot; also returns the exact configured fee for that visit.
-- book_appointment: call ONLY after explicit confirmation; pass visit_type ("initial"/"followup"), consultation_mode ("in_person"/"online"), and whatsapp_requested if asked. Returns a unique reference number (APT-YYYY-NNNNN) that you MUST share clearly with the caller.
-- lookup_appointment: retrieve and verify an existing appointment using reference_code AND caller's registered phone number.
-- modify_appointment: reschedule date/time, change doctor, change service, apply combined changes, or cancel an already-verified appointment ONLY after explicit caller confirmation.
+- book_appointment: call ONLY after explicit confirmation; pass visit_type ("initial"/"followup"), consultation_mode ("in_person"/"online"), and whatsapp_requested if asked. Returns a unique 5-digit numeric reference number (e.g. 48291) that you MUST share clearly with the caller.
+- lookup_appointment: retrieve and verify an existing appointment using the 5-digit reference_code AND caller's registered phone number.
+- modify_appointment: reschedule date/time, change doctor, change service, apply combined changes, or cancel an already-verified appointment ONLY after explicit caller confirmation. Keeps the same 5-digit reference number.
 - request_whatsapp_confirmation: record that the caller wants their confirmed appointment details and reference number sent to WhatsApp after the call ends.
 - NEVER claim an appointment is booked, rescheduled, updated, or cancelled unless the tool returned success.
   If a tool fails, say: "I'm sorry, I couldn't complete that. Our staff will confirm with you shortly."
@@ -210,20 +226,41 @@ You: جی ضرور، کل کس وقت آنا پسند کریں گے؟
 """.strip()
 
 
+_URDU_ARABIC_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
 def normalize_phone(raw: str) -> str:
-    digits = re.sub(r"[\s()-]", "", raw or "")
-    if re.fullmatch(r"\+[1-9]\d{7,14}", digits):
-        return digits
-    if re.fullmatch(r"03\d{9}", digits):
-        return f"+92{digits[1:]}"
-    if re.fullmatch(r"923\d{9}", digits):
-        return f"+{digits}"
-    return raw.strip()
+    ascii_raw = (raw or "").translate(_URDU_ARABIC_DIGITS).strip()
+    digits_only = re.sub(r"\D", "", ascii_raw)
+    if digits_only.startswith("00") and len(digits_only) > 10:
+        digits_only = digits_only[2:]
+    if re.fullmatch(r"9203\d{9}", digits_only):
+        return f"+92{digits_only[3:]}"
+    if re.fullmatch(r"03\d{9}", digits_only):
+        return f"+92{digits_only[1:]}"
+    if re.fullmatch(r"923\d{9}", digits_only):
+        return f"+{digits_only}"
+    if re.fullmatch(r"3\d{9}", digits_only):
+        return f"+92{digits_only}"
+    compact = re.sub(r"[\s()-]", "", ascii_raw)
+    if re.fullmatch(r"\+[1-9]\d{7,14}", compact):
+        return compact
+    return ascii_raw
+
+
+def normalize_reference_input(raw: str) -> str:
+    return (raw or "").translate(_URDU_ARABIC_DIGITS).strip()
 
 
 def build_prompt(cfg: dict) -> str:
+    from datetime import timedelta
+
     tz = ZoneInfo(cfg.get("timezone") or "Asia/Karachi")
-    now = datetime.now(tz).strftime("%A, %d %B %Y, %I:%M %p")
+    now_dt = datetime.now(tz)
+    now = now_dt.strftime("%A, %d %B %Y, %I:%M %p")
+    today_date = cfg.get("today_date") or now_dt.strftime("%Y-%m-%d")
+    tomorrow_date = cfg.get("tomorrow_date") or (now_dt + timedelta(days=1)).strftime("%Y-%m-%d")
+    clinic_phone = cfg.get("phone") or "the clinic reception"
     doctor_lines = []
     for d in cfg.get("doctors") or []:
         spec_list = [d.get("speciality", "Specialist")]
@@ -291,6 +328,9 @@ def build_prompt(cfg: dict) -> str:
         fallback_action=cfg["fallback_action"],
         extra_rules=cfg.get("extra_rules") or "",
         now=now,
+        today_date=today_date,
+        tomorrow_date=tomorrow_date,
+        clinic_phone=clinic_phone,
     )
 
 
@@ -611,12 +651,13 @@ class ClinicAgent(Agent):
     async def lookup_appointment(
         self, context: RunContext, reference_code: str, phone: str
     ) -> str:
-        """Look up and verify an existing appointment using its reference number (e.g. APT-2026-00125) and the caller's registered phone number."""
+        """Look up and verify an existing appointment using its 5-digit reference number (e.g. 48291) and the caller's registered phone number."""
+        norm_ref = normalize_reference_input(reference_code)
         norm_phone = normalize_phone(phone)
         remote = await self._post_booking_api(
             {
                 "action": "lookup_appointment",
-                "reference_code": reference_code,
+                "reference_code": norm_ref,
                 "phone": norm_phone,
             }
         )
@@ -821,7 +862,7 @@ class ClinicAgent(Agent):
             cancel: Set true only to cancel the appointment after explicit caller confirmation.
             reason: Optional short reason for the change.
         """
-        eff_ref = (reference_code or (self.active_appointment or {}).get("reference_code") or "").strip()
+        eff_ref = normalize_reference_input(reference_code or (self.active_appointment or {}).get("reference_code") or "")
         eff_phone = normalize_phone(phone or (self.active_appointment or {}).get("verified_phone") or "")
         if not eff_ref or not eff_phone:
             return "Please ask the caller for both their appointment reference number and registered phone number to verify first."
@@ -882,7 +923,7 @@ class ClinicAgent(Agent):
             phone: Optional caller phone number (uses the verified phone in this call if omitted).
         """
         eff_appt_id = (self.active_appointment or {}).get("id") or ""
-        eff_ref = (reference_code or (self.active_appointment or {}).get("reference_code") or "").strip()
+        eff_ref = normalize_reference_input(reference_code or (self.active_appointment or {}).get("reference_code") or "")
         eff_phone = normalize_phone(phone or (self.active_appointment or {}).get("verified_phone") or "")
 
         payload: dict = {"action": "request_whatsapp_confirmation"}

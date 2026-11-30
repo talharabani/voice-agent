@@ -63,56 +63,76 @@ const FRAG_SRC = /* glsl */ `
   void main() {
     vec2 uv = vUv;
     vec2 centered = uv - 0.5;
-    float r = length(centered);
+    float r = length(centered) * 2.0; // 0 at center, 1 at circle rim
 
-    // Diagonal wind-swept coordinate frame matching the serene sage-cloud mockup
-    float angle = -0.58;
+    // True 3D spherical surface coordinates for physical lighting & glass depth
+    float z = sqrt(max(0.0, 1.0 - min(r * r, 1.0)));
+    vec3 normal = normalize(vec3(centered * 2.0, max(z, 0.08)));
+
+    // Acoustic radial ripples synced to real caller/agent voice energy
+    float waveFreq = 9.0 + uAgent * 4.5 + uCaller * 6.0;
+    float wave = sin(r * waveFreq - uTime * (2.6 + uEnergy * 3.8)) * uEnergy * 0.045;
+    vec2 displaced = centered * (1.0 + wave);
+
+    // Diagonal wind-swept 3D-projected cloud field
+    float angle = -0.55;
     mat2 windRot = mat2(cos(angle), -sin(angle), sin(angle), cos(angle));
-    vec2 p = windRot * (centered * 2.45);
-    p.x *= 0.72; // Elongate wisps diagonally like soft cirrus clouds
+    vec2 p = windRot * (displaced * (2.35 + (1.0 - z) * 0.45));
+    p.x *= 0.74;
 
     float drift = uTime;
-    vec2 flow = vec2(drift * 0.14, drift * 0.05);
+    vec2 flow = vec2(drift * 0.14, drift * 0.055);
 
-    // Two-stage domain-warped FBM for organic billowing cloud wisps
     vec2 q = vec2(
-      fbm(p + flow + vec2(0.0, 0.0)),
+      fbm(p + flow),
       fbm(p - flow * 0.65 + vec2(5.2, 1.3))
     );
 
-    float warpStrength = 0.85 + uEnergy * 0.55 + uAgent * 0.35;
+    float warpStrength = 0.85 + uEnergy * 0.65 + uAgent * 0.35 + uCaller * 0.3;
     vec2 w = vec2(
       fbm(p + warpStrength * q + vec2(1.7, 9.2) + vec2(drift * 0.08, -drift * 0.04)),
       fbm(p + warpStrength * q + vec2(8.3, 2.8) - vec2(drift * 0.06, drift * 0.05))
     );
 
-    float cloud = fbm(p + (0.95 + uEnergy * 0.45) * w);
+    float cloud = fbm(p + (0.95 + uEnergy * 0.5) * w);
 
-    // Soft sky-to-cloud directional gradient: deeper botanical sage upper-right, luminous cream clouds lower-left
+    // Botanical sage-cream 3D palette with distinct audio-reactive accents
     float skyGrad = smoothstep(-0.55, 0.65, centered.x * 0.65 + centered.y * 0.85);
-    float wispMask = smoothstep(0.32, 0.82, cloud + (1.0 - skyGrad) * 0.22 + uEnergy * 0.14);
-    float brightWisp = smoothstep(0.56, 0.92, cloud + (1.0 - skyGrad) * 0.18 + uAgent * 0.12 + uEnergy * 0.12);
+    float wispMask = smoothstep(0.30, 0.82, cloud + (1.0 - skyGrad) * 0.22 + uEnergy * 0.16);
+    float brightWisp = smoothstep(0.55, 0.92, cloud + (1.0 - skyGrad) * 0.18 + uAgent * 0.14 + uEnergy * 0.14);
 
-    // Palette directly matched to the mockup's sage green & warm cream clouds
-    vec3 deepSage   = vec3(0.325, 0.435, 0.365); // #536F5D
-    vec3 midSage    = vec3(0.525, 0.625, 0.530); // #869F87
-    vec3 softMist   = vec3(0.755, 0.795, 0.695); // #C1CBB1
-    vec3 warmCream  = vec3(0.945, 0.922, 0.855); // #F1EBDA
-    vec3 callerTint = vec3(0.450, 0.690, 0.585); // Subtle fresh sage-mint bloom when caller speaks
+    vec3 deepSage    = vec3(0.275, 0.395, 0.325); // Rich botanical emerald-sage
+    vec3 midSage     = vec3(0.495, 0.615, 0.515); // Signature VOXA sage
+    vec3 softMist    = vec3(0.760, 0.805, 0.700); // Luminous mist
+    vec3 warmCream   = vec3(0.955, 0.932, 0.865); // Warm ivory cloud
+    vec3 callerMint  = vec3(0.240, 0.680, 0.530); // Fresh emerald-mint when caller speaks
+    vec3 connectGold = vec3(0.845, 0.665, 0.340); // Warm golden amber while connecting/ringing
 
     vec3 sky = mix(midSage, deepSage, skyGrad);
-    sky = mix(sky, callerTint, uCaller * 0.24);
+    sky = mix(sky, callerMint, uCaller * (0.28 + uEnergy * 0.22));
+    sky = mix(sky, connectGold, uConnect * 0.24);
 
-    vec3 col = mix(sky, softMist, smoothstep(0.18, 0.65, wispMask));
+    vec3 col = mix(sky, softMist, smoothstep(0.18, 0.66, wispMask));
     col = mix(col, warmCream, brightWisp * (0.86 + uEnergy * 0.14));
 
-    // Gentle luminous pulse when agent speaks or while connecting
-    float centerGlow = exp(-r * r * 5.2);
-    col += warmCream * centerGlow * (uAgent * (0.08 + uEnergy * 0.16) + uConnect * 0.08);
+    // 3D directional specular highlight + Fresnel rim glow for tactile glass depth
+    vec3 lightDir = normalize(vec3(-0.42, -0.52, 0.74));
+    vec3 viewDir = vec3(0.0, 0.0, 1.0);
+    vec3 halfVec = normalize(lightDir + viewDir);
+    float diffuse = max(dot(normal, lightDir), 0.0);
+    float specular = pow(max(dot(normal, halfVec), 0.0), 26.0) * (0.16 + uEnergy * 0.12);
+    float fresnel = pow(1.0 - max(dot(normal, viewDir), 0.0), 2.6);
 
-    // Very subtle soft spherical vignette so the circle feels plush and dimensional
-    float edgeSoft = smoothstep(0.52, 0.32, r);
-    col = mix(col * 0.94, col, edgeSoft);
+    col *= 0.86 + 0.22 * diffuse;
+    col += warmCream * specular;
+
+    vec3 rimColor = mix(warmCream, callerMint, uCaller * 0.55);
+    rimColor = mix(rimColor, connectGold, uConnect * 0.5);
+    col += rimColor * fresnel * (0.26 + uEnergy * 0.32 + uAgent * 0.14);
+
+    // Subtle harmonic core glow synchronized with speaking energy
+    float centerGlow = exp(-r * r * 2.2);
+    col += warmCream * centerGlow * (uAgent * (0.09 + uEnergy * 0.18) + uConnect * 0.09);
 
     gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
   }

@@ -10,24 +10,104 @@ import {
   findAvailableSlotsForDate,
   matchClinicDoctor,
   matchClinicService,
+  resolveDateInput,
   resolveSlotDurationMinutes,
+  resolveTimeInput,
   validateSlotRequest,
 } from '@/lib/voice/slot-utils';
 import {
   doctorOffersService,
-  generateFallbackReferenceCode,
+  generateFiveDigitReferenceCode,
+  normalizeLegacyReferenceCode,
+  normalizePhoneForStorage,
   normalizeReferenceCode,
   verifyCallerPhone,
 } from '@/lib/voice/appointment-ref';
 import { findDoctorService, resolveDoctorFee } from '@/lib/voice/doctor-fees';
-import type { AppointmentModification } from '@/types/database';
+import type { AppointmentModification, AppointmentRow } from '@/types/database';
 
 function normalizePhone(raw: string): string {
-  const digits = raw.replace(/[\s()-]/g, '');
-  if (/^\+[1-9]\d{7,14}$/.test(digits)) return digits;
-  if (/^03\d{9}$/.test(digits)) return `+92${digits.slice(1)}`;
-  if (/^923\d{9}$/.test(digits)) return `+${digits}`;
-  return raw.trim();
+  return normalizePhoneForStorage(raw);
+}
+
+async function allocateUniqueFiveDigitCode(userId: string): Promise<string> {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const candidate = generateFiveDigitReferenceCode();
+    const { data, error } = await supabaseAdmin
+      .from('appointments')
+      .select('id')
+      .eq('user_id', userId)
+      .eq('reference_code', candidate)
+      .maybeSingle();
+    if (error && isMissingColumnError(error)) {
+      return candidate;
+    }
+    if (!data) {
+      return candidate;
+    }
+  }
+  return generateFiveDigitReferenceCode();
+}
+
+async function findTenantAppointmentByReference(
+  userId: string,
+  rawRef: string
+): Promise<{ row: AppointmentRow | null; normalizedInput: string | null; schemaMissing?: boolean }> {
+  const fiveDigit = normalizeReferenceCode(rawRef);
+  const legacyRef = normalizeLegacyReferenceCode(rawRef);
+  const normalizedInput = fiveDigit ?? legacyRef;
+  if (!normalizedInput) {
+    return { row: null, normalizedInput: null };
+  }
+
+  // 1. Primary exact match on tenant-scoped reference_code (5-digit or unmigrated legacy)
+  const { data: exact, error: exactErr } = await supabaseAdmin
+    .from('appointments')
+    .select('*')
+    .eq('user_id', userId)
+    .eq('reference_code', normalizedInput)
+    .maybeSingle();
+
+  if (exactErr) {
+    if (isMissingColumnError(exactErr)) {
+      return { row: null, normalizedInput, schemaMissing: true };
+    }
+    throw exactErr;
+  }
+  if (exact) {
+    return { row: exact as AppointmentRow, normalizedInput };
+  }
+
+  // 2. If caller gave a legacy APT-YYYY-NNNNN code after migration 012, match legacy_reference_code
+  if (legacyRef) {
+    const { data: legacyRow, error: legacyErr } = await supabaseAdmin
+      .from('appointments')
+      .select('*')
+      .eq('user_id', userId)
+      .eq('legacy_reference_code', legacyRef)
+      .maybeSingle();
+    if (legacyErr && !isMissingColumnError(legacyErr)) {
+      throw legacyErr;
+    }
+    if (legacyRow) {
+      return { row: legacyRow as AppointmentRow, normalizedInput };
+    }
+  }
+
+  // 3. If caller gave a 5-digit suffix for an unmigrated APT-YYYY-NNNNN record within this clinic
+  if (fiveDigit) {
+    const { data: suffixRows, error: suffixErr } = await supabaseAdmin
+      .from('appointments')
+      .select('*')
+      .eq('user_id', userId)
+      .ilike('reference_code', `%-${fiveDigit}`)
+      .limit(2);
+    if (!suffixErr && suffixRows && suffixRows.length === 1) {
+      return { row: suffixRows[0] as AppointmentRow, normalizedInput };
+    }
+  }
+
+  return { row: null, normalizedInput };
 }
 
 function isMissingColumnError(error: unknown): boolean {
@@ -238,34 +318,24 @@ export async function POST(request: Request) {
     // LOOKUP EXISTING APPOINTMENT (strictly tenant-scoped + caller phone verified)
     // -----------------------------------------------------------------------
     if (input.action === 'lookup_appointment') {
-      const normalizedRef = normalizeReferenceCode(input.reference_code);
-      if (!normalizedRef) {
+      const lookup = await findTenantAppointmentByReference(agent.user_id, input.reference_code);
+      if (lookup.schemaMissing) {
+        return NextResponse.json({
+          ok: false,
+          verified: false,
+          message: 'Appointment reference lookup requires running the latest database migration.',
+        });
+      }
+      if (!lookup.normalizedInput) {
         return NextResponse.json({
           ok: false,
           verified: false,
           message:
-            'That reference number format looks incomplete. Please share the full reference number, like APT-2026-00125.',
+            'That reference number looks incomplete. Please share your 5-digit appointment reference number, like 48291.',
         });
       }
 
-      const { data: existing, error: lookupError } = await supabaseAdmin
-        .from('appointments')
-        .select('*')
-        .eq('user_id', agent.user_id)
-        .eq('reference_code', normalizedRef)
-        .maybeSingle();
-
-      if (lookupError) {
-        if (isMissingColumnError(lookupError)) {
-          return NextResponse.json({
-            ok: false,
-            verified: false,
-            message: 'Appointment reference lookup requires running the latest database migration.',
-          });
-        }
-        throw lookupError;
-      }
-
+      const existing = lookup.row;
       // Never reveal whether a reference exists when phone verification fails (prevents guessing/enumeration)
       if (!existing || !verifyCallerPhone(existing.customer_phone, input.phone)) {
         return NextResponse.json({
@@ -276,24 +346,24 @@ export async function POST(request: Request) {
         });
       }
 
+      const refDisplay = existing.reference_code ?? lookup.normalizedInput;
       return NextResponse.json({
         ok: true,
         verified: true,
         appointment: {
           id: existing.id,
-          reference_code: existing.reference_code ?? normalizedRef,
+          reference_code: refDisplay,
           status: existing.status,
           customer_name: existing.customer_name,
           service: existing.service,
           doctor_name: existing.doctor_name || existing.requested_doctor,
           requested_time: existing.requested_time,
           scheduled_at: existing.scheduled_at,
-          patient_concern: existing.patient_concern,
           modification_count: Array.isArray(existing.modification_history)
             ? existing.modification_history.length
             : 0,
         },
-        message: `Verified appointment ${existing.reference_code ?? normalizedRef}: ${existing.service || 'Clinic consultation'} with ${existing.doctor_name || existing.requested_doctor || 'clinic doctor'} at ${existing.requested_time || 'unscheduled time'} (status: ${existing.status}).`,
+        message: `Verified appointment ${refDisplay}: ${existing.service || 'Clinic consultation'} with ${existing.doctor_name || existing.requested_doctor || 'clinic doctor'} at ${existing.requested_time || 'unscheduled time'} (status: ${existing.status}).`,
       });
     }
 
@@ -324,6 +394,15 @@ export async function POST(request: Request) {
 
       const doctorName = canonicalDoctor?.name ?? input.doctor.trim();
       const timezone = directory.clinic?.timezone || agent.timezone || 'Asia/Karachi';
+      const resolvedDate = resolveDateInput(input.date, timezone);
+      if (!resolvedDate) {
+        return NextResponse.json({
+          ok: false,
+          slots: [],
+          message: 'Please provide a valid date (for example YYYY-MM-DD, tomorrow, or a day of the week like Friday).',
+        });
+      }
+
       const matchedDocService = canonicalDoctor
         ? findDoctorService(canonicalDoctor, resolvedService)
         : null;
@@ -351,15 +430,9 @@ export async function POST(request: Request) {
       });
 
       let excludeId: string | undefined;
-      const excludeRef = normalizeReferenceCode(input.exclude_reference_code);
-      if (excludeRef) {
-        const { data: own } = await supabaseAdmin
-          .from('appointments')
-          .select('id')
-          .eq('user_id', agent.user_id)
-          .eq('reference_code', excludeRef)
-          .maybeSingle();
-        excludeId = own?.id;
+      if (input.exclude_reference_code) {
+        const ownLookup = await findTenantAppointmentByReference(agent.user_id, input.exclude_reference_code);
+        excludeId = ownLookup.row?.id;
       }
 
       const query = supabaseAdmin
@@ -375,7 +448,7 @@ export async function POST(request: Request) {
       if (conflictError) throw conflictError;
 
       const available = findAvailableSlotsForDate({
-        date: input.date,
+        date: resolvedDate,
         timezone,
         clinicHours: directory.clinic?.opening_hours,
         offDays: directory.clinic?.off_days,
@@ -391,24 +464,26 @@ export async function POST(request: Request) {
       });
 
       if (!available.ok) {
-        return NextResponse.json({ ok: false, slots: [], message: available.message });
+        return NextResponse.json({ ok: false, slots: [], date: resolvedDate, message: available.message });
       }
 
       if (!available.slots.length) {
         return NextResponse.json({
           ok: true,
           slots: [],
+          date: resolvedDate,
           doctor: doctorName,
-          message: `No open slots remain with ${doctorName} on ${input.date}. Please suggest another date.`,
+          message: `No open slots remain with ${doctorName} on ${resolvedDate}. Please suggest another date.`,
         });
       }
 
       return NextResponse.json({
         ok: true,
         slots: available.slots,
+        date: resolvedDate,
         slot_minutes: slotMinutes,
         doctor: doctorName,
-        message: `Available ${slotMinutes}-minute slots with ${doctorName} on ${input.date}: ${available.slots.slice(0, 6).join(', ')}.`,
+        message: `Available ${slotMinutes}-minute slots with ${doctorName} on ${resolvedDate}: ${available.slots.slice(0, 6).join(', ')}.`,
       });
     }
 
@@ -417,31 +492,21 @@ export async function POST(request: Request) {
     // Updates the SAME record, keeps reference_code unchanged, appends audit history.
     // -----------------------------------------------------------------------
     if (input.action === 'modify_appointment') {
-      const normalizedRef = normalizeReferenceCode(input.reference_code);
-      if (!normalizedRef) {
+      const lookup = await findTenantAppointmentByReference(agent.user_id, input.reference_code);
+      if (lookup.schemaMissing) {
         return NextResponse.json({
           ok: false,
-          message: 'Please provide a valid appointment reference number like APT-2026-00125.',
+          message: 'Appointment modification requires running the latest database migration.',
+        });
+      }
+      if (!lookup.normalizedInput) {
+        return NextResponse.json({
+          ok: false,
+          message: 'Please provide your 5-digit appointment reference number, like 48291.',
         });
       }
 
-      const { data: existing, error: fetchError } = await supabaseAdmin
-        .from('appointments')
-        .select('*')
-        .eq('user_id', agent.user_id)
-        .eq('reference_code', normalizedRef)
-        .maybeSingle();
-
-      if (fetchError) {
-        if (isMissingColumnError(fetchError)) {
-          return NextResponse.json({
-            ok: false,
-            message: 'Appointment modification requires running the latest database migration.',
-          });
-        }
-        throw fetchError;
-      }
-
+      const existing = lookup.row;
       if (!existing || !verifyCallerPhone(existing.customer_phone, input.phone)) {
         return NextResponse.json({
           ok: false,
@@ -450,17 +515,19 @@ export async function POST(request: Request) {
         });
       }
 
+      const refDisplay = existing.reference_code ?? lookup.normalizedInput;
+
       if (existing.status === 'cancelled') {
         return NextResponse.json({
           ok: false,
-          message: `Appointment ${normalizedRef} is already cancelled and cannot be modified. Would you like to book a new appointment instead?`,
+          message: `Appointment ${refDisplay} is already cancelled and cannot be modified. Would you like to book a new appointment instead?`,
         });
       }
 
       if (existing.status === 'completed') {
         return NextResponse.json({
           ok: false,
-          message: `Appointment ${normalizedRef} is already marked completed and cannot be modified.`,
+          message: `Appointment ${refDisplay} is already marked completed and cannot be modified.`,
         });
       }
 
@@ -506,9 +573,9 @@ export async function POST(request: Request) {
         return NextResponse.json({
           ok: true,
           appointment_id: cancelledRow.id,
-          reference_code: cancelledRow.reference_code ?? normalizedRef,
+          reference_code: cancelledRow.reference_code ?? refDisplay,
           status: 'cancelled',
-          message: `Success: appointment ${cancelledRow.reference_code ?? normalizedRef} has been cancelled.`,
+          message: `Success: appointment ${cancelledRow.reference_code ?? refDisplay} has been cancelled.`,
         });
       }
 
@@ -538,18 +605,28 @@ export async function POST(request: Request) {
       }
 
       const currentDateTime = extractDateAndTime(existing.requested_time, existing.scheduled_at, timezone);
-      const effectiveDate = input.new_date.trim() || currentDateTime?.date || '';
-      const effectiveTime = input.new_time.trim() || currentDateTime?.time || '';
+      const effectiveDate =
+        (input.new_date.trim() ? resolveDateInput(input.new_date.trim(), timezone) : null) ||
+        currentDateTime?.date ||
+        '';
+      const effectiveTime =
+        (input.new_time.trim() ? resolveTimeInput(input.new_time.trim()) : null) ||
+        currentDateTime?.time ||
+        '';
 
       if (!effectiveDate || !effectiveTime) {
         return NextResponse.json({
           ok: false,
-          message: 'Please provide both the new date (YYYY-MM-DD) and time (HH:MM).',
+          message: 'Please provide a valid date and time for rescheduling.',
         });
       }
 
+      const matchedDocService = canonicalDoctor
+        ? findDoctorService(canonicalDoctor, resolvedService)
+        : null;
       const slotMinutes = resolveSlotDurationMinutes({
         service: serviceMatch.service,
+        doctorServiceDuration: matchedDocService?.duration_minutes,
         doctor: canonicalDoctor,
         clinic: directory.clinic,
       });
@@ -561,14 +638,14 @@ export async function POST(request: Request) {
         clinicHours: directory.clinic?.opening_hours,
         offDays: directory.clinic?.off_days,
         doctorAvailability: canonicalDoctor?.availability,
+        workingDays: canonicalDoctor?.working_days,
+        startTime: canonicalDoctor?.start_time,
+        endTime: canonicalDoctor?.end_time,
+        breakTimes: canonicalDoctor?.break_times,
         slotMinutes,
       });
 
-      if (!slot.ok) {
-        return NextResponse.json({ ok: false, message: slot.message });
-      }
-
-      // Check conflict against all OTHER active appointments for the target doctor in this clinic
+      // Load active rows for target doctor so we can both detect conflicts and offer real alternatives
       const conflictQuery = supabaseAdmin
         .from('appointments')
         .select('id, scheduled_at, requested_time')
@@ -582,18 +659,66 @@ export async function POST(request: Request) {
 
       if (conflictError) throw conflictError;
 
+      if (!slot.ok) {
+        const alt = findAvailableSlotsForDate({
+          date: effectiveDate,
+          timezone,
+          clinicHours: directory.clinic?.opening_hours,
+          offDays: directory.clinic?.off_days,
+          doctorAvailability: canonicalDoctor?.availability,
+          workingDays: canonicalDoctor?.working_days,
+          startTime: canonicalDoctor?.start_time,
+          endTime: canonicalDoctor?.end_time,
+          breakTimes: canonicalDoctor?.break_times,
+          slotMinutes,
+          maxPerSlot: canonicalDoctor?.max_appointments_per_slot ?? 1,
+          existingRows: existingRows ?? [],
+          excludeAppointmentId: existing.id,
+        });
+        const altMsg =
+          alt.ok && alt.slots.length > 0
+            ? ` Available slots on ${effectiveDate}: ${alt.slots.slice(0, 5).join(', ')}.`
+            : '';
+        return NextResponse.json({
+          ok: false,
+          alternative_slots: alt.ok ? alt.slots.slice(0, 5) : [],
+          message: `${slot.message}${altMsg}`,
+        });
+      }
+
       const hasOverlap = checkSlotOverlap(
         existingRows ?? [],
         slot.slotStartMs,
         slot.slotMinutes,
         timezone,
-        existing.id
+        existing.id,
+        canonicalDoctor?.max_appointments_per_slot ?? 1
       );
 
       if (hasOverlap) {
+        const alt = findAvailableSlotsForDate({
+          date: effectiveDate,
+          timezone,
+          clinicHours: directory.clinic?.opening_hours,
+          offDays: directory.clinic?.off_days,
+          doctorAvailability: canonicalDoctor?.availability,
+          workingDays: canonicalDoctor?.working_days,
+          startTime: canonicalDoctor?.start_time,
+          endTime: canonicalDoctor?.end_time,
+          breakTimes: canonicalDoctor?.break_times,
+          slotMinutes,
+          maxPerSlot: canonicalDoctor?.max_appointments_per_slot ?? 1,
+          existingRows: existingRows ?? [],
+          excludeAppointmentId: existing.id,
+        });
+        const altMsg =
+          alt.ok && alt.slots.length > 0
+            ? ` Open slots on ${effectiveDate}: ${alt.slots.slice(0, 5).join(', ')}.`
+            : ' Please choose another date.';
         return NextResponse.json({
           ok: false,
-          message: `That slot (${slot.normalizedTime}) is already taken for ${doctorName}. Please choose another time.`,
+          alternative_slots: alt.ok ? alt.slots.slice(0, 5) : [],
+          message: `That slot (${slot.normalizedTime}) is already taken for ${doctorName}.${altMsg}`,
         });
       }
 
@@ -607,12 +732,12 @@ export async function POST(request: Request) {
         return NextResponse.json({
           ok: true,
           appointment_id: existing.id,
-          reference_code: existing.reference_code ?? normalizedRef,
+          reference_code: refDisplay,
           status: existing.status,
           doctor: doctorName,
           service: resolvedService,
           requested_time: slot.normalizedTime,
-          message: `Appointment ${existing.reference_code ?? normalizedRef} is already set to ${resolvedService} with ${doctorName} at ${slot.normalizedTime}.`,
+          message: `Appointment ${refDisplay} is already set to ${resolvedService} with ${doctorName} at ${slot.normalizedTime}.`,
         });
       }
 
@@ -689,12 +814,12 @@ export async function POST(request: Request) {
       return NextResponse.json({
         ok: true,
         appointment_id: updatedRow.id,
-        reference_code: updatedRow.reference_code ?? normalizedRef,
+        reference_code: updatedRow.reference_code ?? refDisplay,
         status: updatedRow.status,
         doctor: doctorName,
         service: resolvedService,
         requested_time: slot.normalizedTime,
-        message: `Success: appointment ${updatedRow.reference_code ?? normalizedRef} updated to ${resolvedService} with ${doctorName} on ${slot.normalizedTime} (status: ${updatedRow.status}).`,
+        message: `Success: appointment ${updatedRow.reference_code ?? refDisplay} updated to ${resolvedService} with ${doctorName} on ${slot.normalizedTime} (status: ${updatedRow.status}).`,
       });
     }
 
@@ -770,10 +895,20 @@ export async function POST(request: Request) {
         clinic: directory.clinic,
       });
 
-      // 3. Validate slot against clinic hours, off_days, doctor working days, start/end, breaks, and duration
+      // 3. Resolve relative dates ("tomorrow", "Friday") & 12h times ("4 PM"), then validate slot
+      const resolvedDate = resolveDateInput(input.date, timezone);
+      const resolvedTime = resolveTimeInput(input.time);
+      if (!resolvedDate || !resolvedTime) {
+        return NextResponse.json({
+          ok: false,
+          available: false,
+          message: 'Please provide a valid date (like YYYY-MM-DD, tomorrow, or Friday) and time (like 16:00 or 4 PM).',
+        });
+      }
+
       const slot = validateSlotRequest({
-        date: input.date,
-        time: input.time,
+        date: resolvedDate,
+        time: resolvedTime,
         timezone,
         clinicHours: directory.clinic?.opening_hours,
         offDays: directory.clinic?.off_days,
@@ -801,16 +936,8 @@ export async function POST(request: Request) {
 
       let excludeId: string | undefined;
       if (input.action === 'check_availability' && input.exclude_reference_code) {
-        const excludeRef = normalizeReferenceCode(input.exclude_reference_code);
-        if (excludeRef) {
-          const { data: own } = await supabaseAdmin
-            .from('appointments')
-            .select('id')
-            .eq('user_id', agent.user_id)
-            .eq('reference_code', excludeRef)
-            .maybeSingle();
-          excludeId = own?.id;
-        }
+        const ownLookup = await findTenantAppointmentByReference(agent.user_id, input.exclude_reference_code);
+        excludeId = ownLookup.row?.id;
       }
 
       // 4. Check tenant-scoped appointment conflicts for this doctor
@@ -862,13 +989,15 @@ export async function POST(request: Request) {
         });
       }
 
-      // 5. Persist appointment strictly under agent.user_id (DB trigger assigns unique APT-YYYY-NNNNN)
+      // 5. Persist appointment strictly under agent.user_id with clinic-unique 5-digit reference_code
       const normPhone = normalizePhone(input.phone);
       const shouldQueueWhatsapp = Boolean(input.whatsapp_requested || directory.clinic?.auto_send_whatsapp);
       const quotedFee = resolvedFee?.configured ? resolvedFee.formatted : null;
+      const fiveDigitCode = await allocateUniqueFiveDigitCode(agent.user_id);
       const baseInsert = {
         user_id: agent.user_id,
         agent_id: agent.id,
+        reference_code: fiveDigitCode,
         doctor_id: canonicalDoctor?.id ?? null,
         doctor_name: doctorName,
         customer_name: input.name,
@@ -921,12 +1050,23 @@ export async function POST(request: Request) {
 
       if (insertError) {
         if (insertError.code === '23505') {
-          return NextResponse.json({
-            ok: false,
-            message: 'Failed: slot already taken.',
-          });
-        }
-        if (isMissingColumnError(insertError)) {
+          const isRefCollision = /reference_code/i.test(String(insertError.message || insertError.details || ''));
+          if (isRefCollision) {
+            const retryCode = await allocateUniqueFiveDigitCode(agent.user_id);
+            const retryRes = await supabaseAdmin
+              .from('appointments')
+              .insert({ ...baseInsert, reference_code: retryCode })
+              .select('id, reference_code, customer_name, customer_phone, service, doctor_name, requested_time, patient_concern, status, whatsapp_status')
+              .single();
+            if (retryRes.error) throw retryRes.error;
+            savedAppt = retryRes.data;
+          } else {
+            return NextResponse.json({
+              ok: false,
+              message: 'Failed: slot already taken.',
+            });
+          }
+        } else if (isMissingColumnError(insertError)) {
           // Fallback 1: migration 011 (visit_type, consultation_mode, quoted_fee) not yet applied
           const { visit_type: _vt, consultation_mode: _cm, quoted_fee: _qf, ...insertWithout011 } = baseInsert;
           const fallback011 = await supabaseAdmin
@@ -944,9 +1084,10 @@ export async function POST(request: Request) {
               .select('id, reference_code, customer_name, customer_phone, service, doctor_name, requested_time, patient_concern, status, whatsapp_status')
               .single();
             if (fallback.error && isMissingColumnError(fallback.error)) {
+              const { reference_code: _rc, ...legacyInsert } = fallbackInsert;
               const legacyFallback = await supabaseAdmin
                 .from('appointments')
-                .insert(fallbackInsert)
+                .insert(legacyInsert)
                 .select('id, customer_name, customer_phone, service, doctor_name, requested_time, patient_concern, status')
                 .single();
               if (legacyFallback.error) throw legacyFallback.error;
@@ -965,7 +1106,7 @@ export async function POST(request: Request) {
       }
 
       if (!savedAppt) throw new Error('Failed to save appointment');
-      const referenceCode = savedAppt.reference_code || generateFallbackReferenceCode();
+      const referenceCode = savedAppt.reference_code || fiveDigitCode;
 
       // 6. Notify designated clinic staff ONLY after database creation succeeded
       const staffNotify = await notifyClinicStaff({
@@ -984,7 +1125,7 @@ export async function POST(request: Request) {
         whatsapp_queued: shouldQueueWhatsapp,
         whatsapp_configured: whatsappConfigured(),
         staff_notified: staffNotify.whatsappSent || staffNotify.webhookSent,
-        message: `Success: appointment booked and confirmed. Appointment reference number is ${referenceCode}. Tell the caller their reference number clearly so they can use it if they need to reschedule or change their appointment later.${shouldQueueWhatsapp ? (whatsappConfigured() ? ' Their WhatsApp confirmation is queued and will be sent automatically right after this call ends.' : ' WhatsApp confirmation was requested, though automatic WhatsApp API is not yet enabled for this clinic.') : ''}`,
+        message: `Success: appointment booked and confirmed. Your 5-digit appointment reference number is ${referenceCode}. Read each digit clearly to the caller so they can easily remember it for any future changes.${shouldQueueWhatsapp ? (whatsappConfigured() ? ' Their WhatsApp confirmation is queued and will be sent automatically right after this call ends.' : ' WhatsApp confirmation was requested, though automatic WhatsApp API is not yet enabled for this clinic.') : ''}`,
       });
     }
 
@@ -1006,14 +1147,16 @@ export async function POST(request: Request) {
         target = data;
       }
 
-      if (!target && normalizedRef) {
-        const { data } = await supabaseAdmin
-          .from('appointments')
-          .select('id, reference_code, status, whatsapp_status')
-          .eq('user_id', agent.user_id)
-          .eq('reference_code', normalizedRef)
-          .maybeSingle();
-        target = data;
+      if (!target && input.reference_code) {
+        const refLookup = await findTenantAppointmentByReference(agent.user_id, input.reference_code);
+        if (refLookup.row) {
+          target = {
+            id: refLookup.row.id,
+            reference_code: refLookup.row.reference_code,
+            status: refLookup.row.status,
+            whatsapp_status: refLookup.row.whatsapp_status,
+          };
+        }
       }
 
       if (!target && normPhone) {

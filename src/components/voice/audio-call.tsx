@@ -35,26 +35,31 @@ const LiveKitCall = dynamic(
   {
     ssr: false,
     loading: () => (
-      <section className="relative mx-auto flex min-h-[calc(100svh-5.5rem)] w-full max-w-md flex-col items-center justify-between px-5 pb-10 pt-8 text-center text-brand-text sm:py-12">
-        <span
-          data-voice-mode="livekit"
-          className="absolute right-4 top-2 rounded-full border border-brand-border/70 bg-brand-surface/80 px-2.5 py-0.5 font-data text-[10px] text-brand-muted"
-        >
-          Mode: livekit
-        </span>
-        <header className="pt-4">
-          <h1 className="font-display text-2xl font-medium tracking-tight sm:text-[1.85rem]">
-            Clinic Reception
-          </h1>
-        </header>
-        <div className="my-auto flex flex-col items-center py-6">
-          <div className="cloud-orb-fallback size-[224px] rounded-full shadow-[0_18px_48px_rgba(78,104,90,0.16)] sm:size-[252px]" />
-          <p className="mt-10 flex items-center gap-2 text-base text-brand-muted">
-            <span className="size-2 animate-pulse rounded-full bg-brand-teal/70" />
-            Ready
-          </p>
+      <section
+        data-voice-mode="livekit"
+        className="mx-auto w-full max-w-xl text-brand-text"
+      >
+        <div className="clinic-voice-room relative flex min-h-[590px] flex-col items-center justify-between overflow-hidden rounded-[2rem] border border-brand-border/90 bg-gradient-to-b from-brand-surface-raised via-brand-surface to-[#ECE5D3] px-6 pb-8 pt-6 text-center shadow-[0_24px_70px_rgba(38,54,43,0.10)] sm:min-h-[640px] sm:px-9 sm:py-8">
+          <div className="flex w-full items-center justify-between">
+            <span className="inline-flex items-center gap-2 rounded-full border border-[#7E9B76]/40 bg-[#E6EFE2]/90 px-3 py-1 font-data text-[10px] font-medium uppercase tracking-[0.12em] text-[#2F4D34]">
+              <span className="size-1.5 animate-pulse rounded-full bg-[#4A6A52]" />
+              AI Voice Concierge
+            </span>
+          </div>
+          <header className="mt-5">
+            <h1 className="font-display text-2xl font-semibold tracking-tight sm:text-[2rem]">
+              Clinic Reception
+            </h1>
+          </header>
+          <div className="my-auto flex flex-col items-center py-6">
+            <div className="cloud-orb-fallback size-[204px] rounded-full shadow-[0_18px_48px_rgba(78,104,90,0.18)] ring-4 ring-brand-surface-raised/80 sm:size-[224px]" />
+            <p className="mt-7 inline-flex items-center gap-2 rounded-full border border-brand-border/80 bg-brand-surface-raised/90 px-4 py-2 text-xs text-brand-muted">
+              <span className="size-2 animate-pulse rounded-full bg-brand-teal/70" />
+              Preparing voice studio…
+            </p>
+          </div>
+          <div className="h-20" />
         </div>
-        <div className="h-16" />
       </section>
     ),
   }

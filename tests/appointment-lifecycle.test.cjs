@@ -5,8 +5,10 @@ const { load } = require('./helpers/load-ts.cjs');
 
 const {
   normalizeReferenceCode,
-  generateFallbackReferenceCode,
+  normalizeLegacyReferenceCode,
+  generateFiveDigitReferenceCode,
   canonicalPhoneDigits,
+  normalizePhoneForStorage,
   verifyCallerPhone,
   doctorOffersService,
 } = load('src/lib/voice/appointment-ref.ts', { crypto });
@@ -15,6 +17,8 @@ const {
   findAvailableSlotsForDate,
   validateSlotRequest,
   matchClinicService,
+  resolveDateInput,
+  resolveTimeInput,
 } = load('src/lib/voice/slot-utils.ts');
 
 const DOCTORS = [
@@ -69,22 +73,50 @@ const SERVICES = [
   },
 ];
 
-test('normalizeReferenceCode handles spoken and formatted reference variations', () => {
-  assert.equal(normalizeReferenceCode('APT-2026-00125'), 'APT-2026-00125');
-  assert.equal(normalizeReferenceCode('apt 2026 125'), 'APT-2026-00125');
-  assert.equal(normalizeReferenceCode('A P T 2026 00125'), 'APT-2026-00125');
-  assert.equal(normalizeReferenceCode('apt202600042'), 'APT-2026-00042');
-  assert.equal(normalizeReferenceCode('12345'), null);
-  assert.match(generateFallbackReferenceCode(new Date('2026-05-01T00:00:00Z')), /^APT-2026-\d{5}$/);
+test('normalizeReferenceCode handles 5-digit spoken, spaced, Unicode, and legacy reference variations', () => {
+  assert.equal(normalizeReferenceCode('48291'), '48291');
+  assert.equal(normalizeReferenceCode('48 291'), '48291');
+  assert.equal(normalizeReferenceCode('#48291'), '48291');
+  assert.equal(normalizeReferenceCode('4-8-2-9-1'), '48291');
+  assert.equal(normalizeReferenceCode('۴۸۲۹۱'), '48291');
+  assert.equal(normalizeReferenceCode('four eight two nine one'), '48291');
+  assert.equal(normalizeReferenceCode('my appointment number is 73104'), '73104');
+  assert.equal(normalizeReferenceCode('APT-2026-00125'), null);
+  assert.equal(normalizeLegacyReferenceCode('APT-2026-00125'), 'APT-2026-00125');
+  assert.equal(normalizeLegacyReferenceCode('apt 2026 125'), 'APT-2026-00125');
+  assert.match(generateFiveDigitReferenceCode(), /^\d{5}$/);
 });
 
-test('verifyCallerPhone requires matching registered phone and normalizes local/E.164 formats', () => {
+test('verifyCallerPhone requires matching registered phone and normalizes local, trunk-zero, Unicode, and E.164 formats', () => {
   assert.equal(canonicalPhoneDigits('0300-1234567'), '923001234567');
   assert.equal(canonicalPhoneDigits('+92 300 1234567'), '923001234567');
+  assert.equal(canonicalPhoneDigits('923001234567'), '923001234567');
+  assert.equal(canonicalPhoneDigits('+92 0300 1234567'), '923001234567');
+  assert.equal(canonicalPhoneDigits('۰۳۰۰۱۲۳۴۵۶۷'), '923001234567');
+  assert.equal(normalizePhoneForStorage('+92 0300 1234567'), '+923001234567');
   assert.equal(verifyCallerPhone('+923001234567', '0300-1234567'), true);
+  assert.equal(verifyCallerPhone('+923001234567', '923001234567'), true);
+  assert.equal(verifyCallerPhone('+923001234567', '+92 0300 1234567'), true);
+  assert.equal(verifyCallerPhone('+923001234567', '۰۳۰۰۱۲۳۴۵۶۷'), true);
   assert.equal(verifyCallerPhone('+923001234567', '+923009999999'), false);
   assert.equal(verifyCallerPhone('+923001234567', ''), false);
   assert.equal(verifyCallerPhone(null, '+923001234567'), false);
+});
+
+test('resolveDateInput and resolveTimeInput accurately resolve relative dates in clinic timezone and 12h/24h times', () => {
+  // 2026-11-30T20:00:00Z is 2026-12-01 01:00 in Asia/Karachi (Tuesday)
+  const now = new Date('2026-11-30T20:00:00.000Z');
+  assert.equal(resolveDateInput('today', 'Asia/Karachi', now), '2026-12-01');
+  assert.equal(resolveDateInput('tomorrow', 'Asia/Karachi', now), '2026-12-02');
+  assert.equal(resolveDateInput('kal', 'Asia/Karachi', now), '2026-12-02');
+  assert.equal(resolveDateInput('day after tomorrow', 'Asia/Karachi', now), '2026-12-03');
+  assert.equal(resolveDateInput('Friday', 'Asia/Karachi', now), '2026-12-04');
+  assert.equal(resolveDateInput('2027-05-10', 'Asia/Karachi', now), '2027-05-10');
+
+  assert.equal(resolveTimeInput('4 PM'), '16:00');
+  assert.equal(resolveTimeInput('4:30 pm'), '16:30');
+  assert.equal(resolveTimeInput('16:00'), '16:00');
+  assert.equal(resolveTimeInput('9:00 AM'), '09:00');
 });
 
 test('doctorOffersService prevents assigning an unqualified doctor from another department', () => {

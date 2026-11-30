@@ -102,6 +102,7 @@ export type AppointmentModification = {
 export type AppointmentRow = {
   id: string;
   reference_code?: string | null;
+  legacy_reference_code?: string | null;
   user_id: string;
   agent_id: string;
   conversation_id: string | null;

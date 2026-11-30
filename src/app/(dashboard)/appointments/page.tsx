@@ -1348,7 +1348,7 @@ export default function AppointmentsPage() {
                                       isSelected ? "text-[#F8F4E9]/85" : "text-[#4A6850]"
                                     }`}
                                   >
-                                    {appt.reference_code.replace(/^APT-\d{4}-/, "#")}
+                                    #{appt.reference_code.replace(/^APT-\d{4}-/, "")}
                                   </span>
                                 )}
                               </div>

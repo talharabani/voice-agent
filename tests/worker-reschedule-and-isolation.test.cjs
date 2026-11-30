@@ -1,0 +1,303 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const { load } = require('./helpers/load-ts.cjs');
+
+const AGENT_A = '11111111-1111-4111-8111-111111111111';
+const AGENT_B = '22222222-2222-4222-8222-222222222222';
+const DOC_A1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
+const DOC_A2 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2';
+
+function createHarness() {
+  const agents = [
+    { id: AGENT_A, user_id: 'clinic-a', timezone: 'Asia/Karachi', is_active: true },
+    { id: AGENT_B, user_id: 'clinic-b', timezone: 'Asia/Karachi', is_active: true },
+  ];
+  const appointments = [];
+
+  const clinicDirectories = {
+    'clinic-a': {
+      clinic: {
+        user_id: 'clinic-a',
+        clinic_name: 'ABC Clinic',
+        address: 'Lahore',
+        phone: '+923001111111',
+        opening_hours: 'Mon-Sat 10:00 to 19:00',
+        off_days: 'Sunday',
+        timezone: 'Asia/Karachi',
+        default_slot_minutes: 30,
+        auto_send_whatsapp: false,
+      },
+      doctors: [
+        {
+          id: DOC_A1,
+          name: 'Dr. Ahmed',
+          specialty: 'Dentist',
+          qualifications: 'BDS',
+          experience_years: 8,
+          description: 'Dental checkup and whitening',
+          photo_url: null,
+          availability: 'Mon-Sat 10:00 to 19:00',
+          working_days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'],
+          start_time: '10:00',
+          end_time: '19:00',
+          break_times: '',
+          supports_in_person: true,
+          supports_online: false,
+          fee_currency: 'PKR',
+          initial_consultation_fee: 2000,
+          followup_fee: 1000,
+          online_consultation_fee: null,
+          services_offered: [],
+          consultation_fee: 'PKR 2,000',
+          slot_duration_minutes: 30,
+          max_appointments_per_slot: 1,
+          languages: ['Urdu', 'English'],
+          concern_keywords: ['dental', 'teeth'],
+        },
+        {
+          id: DOC_A2,
+          name: 'Dr. Bilal',
+          specialty: 'Dentist',
+          qualifications: 'BDS, FCPS',
+          experience_years: 10,
+          description: 'Dental consultation and root canal',
+          photo_url: null,
+          availability: 'Mon-Sat 10:00 to 19:00',
+          working_days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'],
+          start_time: '10:00',
+          end_time: '19:00',
+          break_times: '',
+          supports_in_person: true,
+          supports_online: false,
+          fee_currency: 'PKR',
+          initial_consultation_fee: 2500,
+          followup_fee: 1200,
+          online_consultation_fee: null,
+          services_offered: [],
+          consultation_fee: 'PKR 2,500',
+          slot_duration_minutes: 30,
+          max_appointments_per_slot: 1,
+          languages: ['Urdu', 'English'],
+          concern_keywords: ['dental', 'teeth'],
+        },
+      ],
+      services: [
+        { id: 'svc-1', name: 'Dental Consultation', category: 'Dental', description: 'Dental exam', fee: 'PKR 2,000', duration_minutes: 30, doctor_ids: [] },
+      ],
+      available: true,
+    },
+    'clinic-b': {
+      clinic: {
+        user_id: 'clinic-b',
+        clinic_name: 'XYZ Clinic',
+        address: 'Karachi',
+        phone: '+923002222222',
+        opening_hours: 'Mon-Sat 09:00 to 18:00',
+        off_days: 'Sunday',
+        timezone: 'Asia/Karachi',
+        default_slot_minutes: 30,
+        auto_send_whatsapp: false,
+      },
+      doctors: [],
+      services: [],
+      available: true,
+    },
+  };
+
+  class Query {
+    constructor(table) {
+      this.table = table;
+      this.filters = [];
+      this.insertRow = null;
+      this.updateValues = null;
+    }
+    select() { return this; }
+    eq(k, v) { this.filters.push((r) => r[k] === v); return this; }
+    neq(k, v) { this.filters.push((r) => r[k] !== v); return this; }
+    in(k, vals) { this.filters.push((r) => vals.includes(r[k])); return this; }
+    ilike(k, pattern) {
+      const re = new RegExp('^' + String(pattern).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*') + '$', 'i');
+      this.filters.push((r) => r[k] != null && re.test(String(r[k])));
+      return this;
+    }
+    or(expr) {
+      const parts = expr.split(',');
+      this.filters.push((r) =>
+        parts.some((p) => {
+          const [col, op, ...rest] = p.split('.');
+          const val = rest.join('.');
+          if (op === 'eq') return r[col] === val;
+          if (op === 'ilike') return String(r[col] ?? '').toLowerCase() === val.toLowerCase();
+          return false;
+        })
+      );
+      return this;
+    }
+    limit() { return this; }
+    order() { return this; }
+    insert(row) { this.insertRow = row; return this; }
+    update(vals) { this.updateValues = vals; return this; }
+    _rows() {
+      const source = this.table === 'agents' ? agents : appointments;
+      return source.filter((r) => this.filters.every((f) => f(r)));
+    }
+    _exec(singleMode) {
+      if (this.insertRow) {
+        const created = {
+          id: crypto.randomUUID(),
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+          modification_history: [],
+          ...this.insertRow,
+        };
+        appointments.push(created);
+        return { data: { ...created }, error: null };
+      }
+      const matched = this._rows();
+      if (this.updateValues) {
+        for (const r of matched) Object.assign(r, this.updateValues);
+        return { data: singleMode ? (matched[0] ? { ...matched[0] } : null) : matched.map((r) => ({ ...r })), error: null };
+      }
+      if (singleMode) return { data: matched[0] ? { ...matched[0] } : null, error: null };
+      return { data: matched.map((r) => ({ ...r })), error: null };
+    }
+    single() { return Promise.resolve(this._exec(true)); }
+    maybeSingle() { return Promise.resolve(this._exec(true)); }
+    then(resolve, reject) { return Promise.resolve(this._exec(false)).then(resolve, reject); }
+  }
+
+  class ApiError extends Error {
+    constructor(message, status) { super(message); this.status = status; }
+  }
+
+  const route = load(
+    'src/app/api/worker/bookings/route.ts',
+    {
+      'next/server': { NextResponse: Response },
+      crypto,
+      '@/lib/worker-auth': { requireWorkerSecret() {} },
+      '@/lib/api-helpers': {
+        ApiError,
+        apiErrorResponse(err) {
+          return Response.json({ error: err.message }, { status: err.status || 500 });
+        },
+      },
+      '@/lib/supabase/admin': { supabaseAdmin: { from: (table) => new Query(table) } },
+      '@/lib/clinic-directory': { async loadClinicDirectory(userId) { return clinicDirectories[userId]; } },
+      '@/lib/whatsapp': {
+        async notifyClinicStaff() { return { whatsappSent: false, webhookSent: false }; },
+        async sendAppointmentConfirmation() { return { sent: false, status: 'setup_required' }; },
+        whatsappConfigured() { return false; },
+      },
+    }
+  );
+
+  async function callApi(payload) {
+    const res = await route.POST(
+      new Request('https://test.example/api/worker/bookings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+    );
+    return { status: res.status, body: await res.json() };
+  }
+
+  return { callApi, appointments };
+}
+
+test('full booking -> verification (varied phone formats) -> cross-clinic block -> rescheduling & slot release', async () => {
+  const { callApi, appointments } = createHarness();
+
+  // 1. Book a new appointment (future Wednesday 2027-06-09 at 16:00)
+  const booked = await callApi({
+    action: 'book_appointment',
+    agent_id: AGENT_A,
+    name: 'Ali Raza',
+    phone: '+923001234567',
+    doctor: 'Dr. Ahmed',
+    date: '2027-06-09',
+    time: '4 PM',
+    service: 'Dental Consultation',
+  });
+  assert.equal(booked.status, 200);
+  assert.equal(booked.body.ok, true);
+  const ref = booked.body.reference_code;
+  assert.match(ref, /^\d{5}$/, 'Reference number must be exactly 5 digits with no prefixes');
+  assert.equal(appointments.length, 1);
+
+  // 2. Verify with different phone number formats (local 0300, 92300, trunk zero +92 0300, Urdu digits)
+  for (const phoneVariant of ['03001234567', '923001234567', '+92 0300 1234567', '۰۳۰۰۱۲۳۴۵۶۷']) {
+    const lookup = await callApi({
+      action: 'lookup_appointment',
+      agent_id: AGENT_A,
+      reference_code: ref,
+      phone: phoneVariant,
+    });
+    assert.equal(lookup.body.ok, true, `Failed for phone variant: ${phoneVariant}`);
+    assert.equal(lookup.body.verified, true);
+    assert.equal(lookup.body.appointment.reference_code, ref);
+  }
+
+  // 3. Wrong phone is rejected
+  const wrongPhone = await callApi({
+    action: 'lookup_appointment',
+    agent_id: AGENT_A,
+    reference_code: ref,
+    phone: '+923009999999',
+  });
+  assert.equal(wrongPhone.body.ok, false);
+  assert.equal(wrongPhone.body.verified, false);
+
+  // 4. Cross-clinic isolation: Clinic B cannot access Clinic A's appointment even with exact code + phone
+  const crossTenant = await callApi({
+    action: 'lookup_appointment',
+    agent_id: AGENT_B,
+    reference_code: ref,
+    phone: '+923001234567',
+  });
+  assert.equal(crossTenant.body.ok, false);
+  assert.equal(crossTenant.body.verified, false);
+
+  // 5. Reschedule to unavailable Sunday -> rejected WITHOUT modifying original booking
+  const badDate = await callApi({
+    action: 'modify_appointment',
+    agent_id: AGENT_A,
+    reference_code: ref,
+    phone: '03001234567',
+    new_date: '2027-06-13', // Sunday off day
+    new_time: '15:00',
+  });
+  assert.equal(badDate.body.ok, false);
+  assert.equal(appointments[0].requested_time, '2027-06-09 16:00');
+
+  // 6. Reschedule to new date + time + different doctor (Dr. Bilal)
+  const moved = await callApi({
+    action: 'modify_appointment',
+    agent_id: AGENT_A,
+    reference_code: ref,
+    phone: '03001234567',
+    new_date: '2027-06-10',
+    new_time: '2 PM',
+    new_doctor: 'Dr. Bilal',
+  });
+  assert.equal(moved.body.ok, true);
+  assert.equal(moved.body.reference_code, ref, 'Original 5-digit reference must be preserved');
+  assert.equal(moved.body.status, 'rescheduled');
+  assert.equal(moved.body.doctor, 'Dr. Bilal');
+  assert.equal(moved.body.requested_time, '2027-06-10 14:00');
+  assert.equal(appointments.length, 1, 'Must update existing appointment, never duplicate');
+
+  // 7. Original slot (Dr. Ahmed, 2027-06-09 16:00) is now released and available for another booking!
+  const recheckOldSlot = await callApi({
+    action: 'check_availability',
+    agent_id: AGENT_A,
+    doctor: 'Dr. Ahmed',
+    date: '2027-06-09',
+    time: '16:00',
+    service: 'Dental Consultation',
+  });
+  assert.equal(recheckOldSlot.body.ok, true);
+  assert.equal(recheckOldSlot.body.available, true);
+});

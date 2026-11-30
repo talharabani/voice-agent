@@ -5,6 +5,7 @@ import { ApiError, apiErrorResponse, requireApiUser } from "@/lib/api-helpers";
 import { supabaseAdmin } from "@/lib/supabase/admin";
 import { loadClinicDirectory } from "@/lib/clinic-directory";
 import { computeAppointmentStats, safeClinicTimezone } from "@/lib/appointment-stats";
+import { generateFiveDigitReferenceCode } from "@/lib/voice/appointment-ref";
 import { notifyClinicStaff, sendAppointmentConfirmation, whatsappConfigured } from "@/lib/whatsapp";
 
 function isMissingColumnError(error: unknown): boolean {
@@ -135,9 +136,22 @@ export async function POST(req: Request) {
     const scheduledDate = new Date(input.scheduled_at);
     const requestedTime = `${scheduledDate.getFullYear()}-${String(scheduledDate.getMonth() + 1).padStart(2, "0")}-${String(scheduledDate.getDate()).padStart(2, "0")} ${String(scheduledDate.getHours()).padStart(2, "0")}:${String(scheduledDate.getMinutes()).padStart(2, "0")}`;
 
+    let fiveDigitRef = generateFiveDigitReferenceCode();
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const { data: existingRef, error: refCheckErr } = await supabaseAdmin
+        .from("appointments")
+        .select("id")
+        .eq("user_id", user.id)
+        .eq("reference_code", fiveDigitRef)
+        .maybeSingle();
+      if (refCheckErr || !existingRef) break;
+      fiveDigitRef = generateFiveDigitReferenceCode();
+    }
+
     const baseInsert = {
       user_id: user.id,
       agent_id: agentRes.data.id,
+      reference_code: fiveDigitRef,
       doctor_id: doctorRes.data.id,
       doctor_name: doctorRes.data.name,
       requested_doctor: doctorRes.data.name,

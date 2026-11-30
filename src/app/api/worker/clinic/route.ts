@@ -169,9 +169,22 @@ export async function GET(request: Request) {
       .filter((v): v is string => Boolean(v && v.trim()))
       .join('\n');
 
+    const timezone = clinic?.timezone || agent.timezone || 'Asia/Karachi';
+    const todayDate = new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+    const tomorrowDate = new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date(Date.now() + 24 * 60 * 60 * 1000));
+
     return NextResponse.json({
       clinic: {
-        tenant_id: agent.user_id,
         agent_id: agent.id,
         agent_name: agent.name,
         greeting: agent.greeting || '',
@@ -188,7 +201,9 @@ export async function GET(request: Request) {
         default_language: LANGUAGE_LABELS[langCode] || 'Urdu',
         tone: 'warm, polite and professional',
         emergency_number: clinic?.phone || '1122',
-        timezone: clinic?.timezone || agent.timezone || 'Asia/Karachi',
+        timezone,
+        today_date: todayDate,
+        tomorrow_date: tomorrowDate,
         doctors,
         services_list: configuredServices,
         services: configuredServices.length ? `  - ${servicesSummary}` : servicesSummary,

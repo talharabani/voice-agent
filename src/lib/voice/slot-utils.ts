@@ -3,6 +3,122 @@ import type { ClinicProfileRow, ClinicService, PublicDoctor } from '@/types/data
 const DEFAULT_SLOT_MINUTES = Math.min(180, Math.max(5, Number(process.env.CLINIC_SLOT_MINUTES || 30)));
 const WEEKDAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'] as const;
 
+function getClinicTodayParts(timezone: string, now = new Date()): { year: number; month: number; day: number; weekdayIndex: number } {
+  const tz = timezone?.trim() || 'Asia/Karachi';
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(now);
+    const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0);
+    const year = get('year');
+    const month = get('month');
+    const day = get('day');
+    const weekdayIndex = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+    return { year, month, day, weekdayIndex };
+  } catch {
+    return {
+      year: now.getUTCFullYear(),
+      month: now.getUTCMonth() + 1,
+      day: now.getUTCDate(),
+      weekdayIndex: now.getUTCDay(),
+    };
+  }
+}
+
+function addCalendarDays(year: number, month: number, day: number, deltaDays: number): string {
+  const dt = new Date(Date.UTC(year, month - 1, day + deltaDays));
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(dt.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * Resolve exact YYYY-MM-DD OR natural relative date expressions ("today", "tomorrow", "kal",
+ * "day after tomorrow", "parso", "Friday", "next Monday") accurately in the clinic's timezone.
+ */
+export function resolveDateInput(
+  rawDate: string | null | undefined,
+  timezone: string,
+  now = new Date()
+): string | null {
+  const trimmed = (rawDate ?? '').trim();
+  if (!trimmed) return null;
+
+  const iso = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(trimmed);
+  if (iso) {
+    return `${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}`;
+  }
+
+  const lower = trimmed.toLowerCase();
+  const today = getClinicTodayParts(timezone, now);
+
+  if (/\b(?:day\s+after\s+tomorrow|parso|پرسوں)\b/i.test(lower)) {
+    return addCalendarDays(today.year, today.month, today.day, 2);
+  }
+  if (/\b(?:tomorrow|kal|کل)\b/i.test(lower)) {
+    return addCalendarDays(today.year, today.month, today.day, 1);
+  }
+  if (/\b(?:today|aaj|آج)\b/i.test(lower)) {
+    return addCalendarDays(today.year, today.month, today.day, 0);
+  }
+
+  const weekdayPatterns: Array<[RegExp, number]> = [
+    [/\b(?:sun(?:day)?|itwar|اتوار)\b/i, 0],
+    [/\b(?:mon(?:day)?|peer|پیر)\b/i, 1],
+    [/\b(?:tue(?:s(?:day)?)?|mangal|منگل)\b/i, 2],
+    [/\b(?:wed(?:nesday)?|budh|بدھ)\b/i, 3],
+    [/\b(?:thu(?:rs(?:day)?)?|jumeraat|جمعرات)\b/i, 4],
+    [/\b(?:fri(?:day)?|jumma|juma|جمعہ)\b/i, 5],
+    [/\b(?:sat(?:urday)?|hafta|ہفتہ)\b/i, 6],
+  ];
+
+  for (const [re, targetIdx] of weekdayPatterns) {
+    if (re.test(lower)) {
+      let delta = (targetIdx - today.weekdayIndex + 7) % 7;
+      if (delta === 0) delta = 7; // Saying "Friday" on Friday means next Friday (never a past slot)
+      return addCalendarDays(today.year, today.month, today.day, delta);
+    }
+  }
+
+  // Try natural calendar date like "December 5" or "5 Dec 2026"
+  const parsed = Date.parse(trimmed);
+  if (!Number.isNaN(parsed)) {
+    const dt = new Date(parsed);
+    const hasYear = /\b20\d{2}\b/.test(trimmed);
+    const y = hasYear ? dt.getFullYear() : today.year;
+    const m = dt.getMonth() + 1;
+    const d = dt.getDate();
+    return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  }
+
+  return null;
+}
+
+/**
+ * Normalize 24-hour ("16:00", "9:30") or 12-hour ("4 PM", "4:30 pm", "11 am") time inputs to HH:MM.
+ */
+export function resolveTimeInput(rawTime: string | null | undefined): string | null {
+  const trimmed = (rawTime ?? '').trim();
+  if (!trimmed) return null;
+
+  const m = /^(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?$/i.exec(trimmed);
+  if (!m) return null;
+
+  let hour = Number(m[1]);
+  const minute = Number(m[2] ?? 0);
+  const mer = m[3]?.replace(/\./g, '').toLowerCase();
+
+  if (mer === 'pm' && hour < 12) hour += 12;
+  else if (mer === 'am' && hour === 12) hour = 0;
+
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+}
+
 export function getSlotMinutes(): number {
   return DEFAULT_SLOT_MINUTES;
 }
